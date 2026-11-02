@@ -53,9 +53,16 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	raw, err := io.ReadAll(file)
+	// 限制读取大小：面板导入是鉴权接口，但不该让一个超大文件把进程 OOM 掉。
+	// 32MB 足够容纳几千个账号的 cockpit 导出（实测单账号 JSON 约 1KB）。
+	const maxImportBytes = 32 << 20
+	raw, err := io.ReadAll(io.LimitReader(file, maxImportBytes+1))
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "read file: "+err.Error())
+		return
+	}
+	if len(raw) > maxImportBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, "文件过大（上限 32MB）")
 		return
 	}
 

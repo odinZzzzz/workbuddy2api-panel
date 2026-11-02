@@ -118,6 +118,14 @@ type Config struct {
 	// StickerCollectMaxKB 收藏单张图片的大小上限（KB，默认 1024）。
 	StickerCollectMaxKB int `json:"sticker_collect_max_kb"`
 
+	// TTSURL 本地 TTS 网关地址（经 frp 映射到服务器；空 = 不启用语音回复）。
+	//
+	// 为什么只发预录口头禅：本机 8GB 卡生成一句要 ~90 秒，实时合成不现实。
+	// 网关命中缓存才返回音频，未命中回 202，bot 侧据此判断"这句没录"。
+	TTSURL string `json:"tts_url"`
+	// TTSToken 调 TTS 网关的鉴权 token（网关经 frp 暴露在公网端口，必须鉴权）。
+	TTSToken string `json:"tts_token"`
+
 	// StickerDir 表情包目录（本地图片，随机挑一张发）；空 = 不支持发表情。
 	StickerDir string `json:"sticker_dir"`
 	// StickerCommand 发表情包的关键词（默认「表情」「来个表情」）。

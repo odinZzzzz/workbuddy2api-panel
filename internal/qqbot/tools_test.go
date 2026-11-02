@@ -130,12 +130,19 @@ var wantTools = []string{
 	"add_gunsmith_code", "chart_events", "chart_market", "chart_password", "daily_password",
 	"draw_chart", "draw_sticker", "get_sticker_template", "gunsmith_card_list", "gunsmith_code",
 	"list_sticker_templates", "market", "official_news", "poke_user", "recall_user",
-	"remember_note", "send_face", "send_pet", "send_sticker",
+	"remember_note", "send_face", "send_pet", "send_sticker", "send_voice",
 }
 
 // newToolTestBridge 造一个能跑工具的 Bridge：
 // OneBot 指向 httptest 假服务（send/poke 不会真发 QQ），kb/sticker 用临时目录，kkrb 关闭。
 func newToolTestBridge(t *testing.T) *Bridge {
+	t.Helper()
+	return newToolTestBridgeWith(t, nil)
+}
+
+// newToolTestBridgeWith 同 newToolTestBridge，但允许在 New 之前改配置
+// （cfg() 返回副本，构造后改不了）。
+func newToolTestBridgeWith(t *testing.T, tweak func(*Config)) *Bridge {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -155,6 +162,9 @@ func newToolTestBridge(t *testing.T) *Bridge {
 	cfg.ChartFont = testFontPath()
 	_ = os.MkdirAll(cfg.KBDir, 0o755)
 	_ = os.MkdirAll(cfg.StickerDir, 0o755)
+	if tweak != nil {
+		tweak(&cfg)
+	}
 	return New(cfg)
 }
 
@@ -427,5 +437,76 @@ func TestTool_rememberTrait(t *testing.T) {
 	d := b.mem.Describe(2002)
 	if !strings.Contains(d, "特点：") || !strings.Contains(d, "爱问配置") {
 		t.Errorf("Describe 应含特点:\n%s", d)
+	}
+}
+
+// send_voice：命中缓存 → 发 record；未预录 → 明确说"没录"；未配置 → 报错。
+func TestTool_sendVoice(t *testing.T) {
+	fakeMP3 := []byte("ID3fake-mp3-payload")
+	var gotToken string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotToken = r.Header.Get("X-TTS-Token")
+		switch r.URL.Path {
+		case "/tts":
+			var body struct {
+				Text string `json:"text"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body.Text == "跪下。" { // 预录过的
+				w.Header().Set("Content-Type", "audio/mpeg")
+				_, _ = w.Write(fakeMP3)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted) // 未预录
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer ts.Close()
+
+	b := newToolTestBridgeWith(t, func(c *Config) {
+		c.TTSURL = ts.URL
+		c.TTSToken = "tok-123"
+	})
+	ev := &Event{MessageType: "private", UserID: 1, SelfID: 2}
+
+	// 命中缓存：应成功，且 token 带上了
+	got, err := callTool(t, b, ev, "send_voice", map[string]any{"text": "跪下。"})
+	if err != nil {
+		t.Fatalf("命中缓存不该报错: %v", err)
+	}
+	if !strings.Contains(got, "语音") {
+		t.Errorf("应确认已发语音，实际 %q", got)
+	}
+	if gotToken != "tok-123" {
+		t.Errorf("鉴权 token 未带上，实际 %q", gotToken)
+	}
+
+	// 未预录：应明确说没录，而不是报错
+	got, err = callTool(t, b, ev, "send_voice", map[string]any{"text": "这句话没录过"})
+	if err != nil {
+		t.Fatalf("未预录不该报错: %v", err)
+	}
+	if !strings.Contains(got, "没预录") {
+		t.Errorf("应提示没预录，实际 %q", got)
+	}
+
+	// 空文本
+	got, err = callTool(t, b, ev, "send_voice", map[string]any{"text": "  "})
+	if err != nil || got == "" {
+		t.Errorf("空文本应给提示: got=%q err=%v", got, err)
+	}
+}
+
+// 未配置 tts_url 时，工具应报错（而不是静默成功）。
+func TestTool_sendVoice_notConfigured(t *testing.T) {
+	b := newToolTestBridge(t) // TTSURL 默认空
+	_, err := callTool(t, b, &Event{MessageType: "private", UserID: 1, SelfID: 2},
+		"send_voice", map[string]any{"text": "跪下。"})
+	if err == nil {
+		t.Fatal("未配置时应报错")
+	}
+	if !strings.Contains(err.Error(), "未启用") {
+		t.Errorf("错误信息应说明未启用，实际 %v", err)
 	}
 }

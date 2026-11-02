@@ -154,7 +154,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return sb.String(), nil
 		})
 
-	add("gunsmith_code", "查改枪码（烽火地带，抖音博主配置）。weapon=枪名或关键词。返回的码原样输出，别改写。",
+	add("gunsmith_code", "查改枪码。weapon=枪名。返回的码原样输出，别改写。",
 		obj(map[string]any{
 			"weapon": map[string]any{"type": "string", "description": "枪名或关键词，如 M700 / MK47；不传=列出全部"},
 		}),
@@ -169,7 +169,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return "知识库里没有这把枪的码。可用 gunsmith_card_list 看收录了哪些枪。", nil
 		})
 
-	add("gunsmith_card_list", "列出知识库里收录了哪些枪型的改枪码（含每把枪的套数）。返回的是「- 枪名：N 套」列表，**原样输出**，不要重排成表格或合并列。",
+	add("gunsmith_card_list", "列出知识库里有哪些枪的改枪码。返回「- 枪名：N 套」，原样输出别重排。",
 		obj(map[string]any{}),
 		func(tc toolContext, args json.RawMessage) (string, error) {
 			text, ok := tc.b.gunsmithCard("")
@@ -179,7 +179,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return text, nil
 		})
 
-	add("add_gunsmith_code", "把群友给的码加进知识库（仅已收录的枪）。成功后一句话确认。",
+	add("add_gunsmith_code", "把群友给的码加进知识库（仅已收录的枪）。",
 		obj(map[string]any{
 			"weapon": map[string]any{"type": "string", "description": "枪名，必须是已收录的，如 M700 / MK47"},
 			"code":   map[string]any{"type": "string", "description": "16~24 位分享码（大写字母数字）"},
@@ -317,7 +317,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return fmt.Sprintf("已把「%s」画成柱状图并发送（%d 条）", title, len(items)), nil
 		})
 
-	add("market", "查市场数据。kind：craft=制造推荐 / material=材料价格浮动 / ammo=子弹利润与热门。",
+	add("market", "市场数据。kind：craft 制造 / material 材料 / ammo 子弹。",
 		obj(map[string]any{
 			"kind": map[string]any{"type": "string", "enum": []string{"craft", "material", "ammo"},
 				"description": "要查哪类，默认 craft"},
@@ -416,6 +416,34 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return stickerStyleGuide + "\n【参考模板的画法规格】\n" + DescribeSVG(src), nil
 		})
 
+	add("send_voice", "语音说一句口头禅（御姐音）。text 必须是预录短句，如「跪下。」；没预录会失败。",
+		obj(map[string]any{
+			"text": map[string]any{"type": "string", "description": "要说的台词（预录库里的短句）"},
+		}, "text"),
+		func(tc toolContext, args json.RawMessage) (string, error) {
+			var in struct {
+				Text string `json:"text"`
+			}
+			if err := json.Unmarshal(args, &in); err != nil {
+				return "", fmt.Errorf("参数解析失败: %w", err)
+			}
+			text := strings.TrimSpace(in.Text)
+			if text == "" {
+				return "没说内容", nil
+			}
+			mp3, cached, err := tc.b.ttsFetch(text)
+			if err != nil {
+				return "", err
+			}
+			if !cached {
+				return "这句没预录，发不了语音（只能用文字）", nil
+			}
+			if err := tc.b.sendVoice(tc.ev, mp3); err != nil {
+				return "", err
+			}
+			return "已用语音说：" + text, nil
+		})
+
 	add("send_face", "发 QQ 原生表情。name 传中文名或 id。常用："+faceNames(),
 		obj(map[string]any{
 			"name": map[string]any{"type": "string", "description": "表情中文名或数字 id，如 白眼 / 12"},
@@ -464,9 +492,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 	// send_pet：直接发元气鲸鱼娘官方立绘（dsh-whale-musume，MIT）。
 	// 为什么不让模型画：用户明确"直接复用资源，用原来的图"——这些是现成美术资产，
 	// 质量/还原度都远超手绘 SVG；bot 只负责"听懂情绪 → 选对状态 → 发出去"。
-	add("send_pet", "发鲸鱼娘立绘。state 键或中文，不传=greet。常用："+
-		"greet/angry/meme-cry/blush/meme-smug/meme-shock/meme-heart。"+
-		"deco 加装饰（blush/frame/heart/star），text 加字幕",
+	add("send_pet", "发鲸鱼娘立绘。state 键或中文（不传=greet）；deco 加装饰；text 加字幕",
 		obj(map[string]any{
 			"state": map[string]any{"type": "string", "description": "状态键或中文"},
 			"deco":  map[string]any{"type": "string", "description": "逗号分隔：blush/frame/heart/star"},
@@ -608,7 +634,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return "已戳对方一下", nil
 		})
 
-	add("recall_user", "查你对某个人的记忆（次数/原话/印象/好感度/画像）。默认查当前说话人；要看别人就传 uid（本条消息 @ 的人）。",
+	add("recall_user", "查你对某人的记忆（次数/原话/印象/好感）。默认查当前说话人，看别人传 uid。",
 		obj(map[string]any{
 			"uid": map[string]any{"type": "integer", "description": "要查的 QQ 号；不传=当前说话人"},
 		}),
