@@ -2,9 +2,12 @@ package qqbot
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -110,5 +113,283 @@ func TestChatToolLoop(t *testing.T) {
 	}
 	if round < 2 {
 		t.Errorf("应发生至少两轮请求，实际 %d", round)
+	}
+}
+
+// ==================== 每个工具的回归测试 ====================
+//
+// 约定（见项目 AGENTS.md）：**新增或修改工具必须同时补用例**，
+// 且 `go test ./internal/qqbot/` 全绿才算改完。
+//
+// 分层：①注册完整性（漏注册=模型永远调不到，静默失效最难发现）
+//       ②schema 合法性（描述过长撑爆 prompt 预算）
+//       ③逐个工具可执行（httptest 假 OneBot，发送类工具也能真跑）
+
+// wantTools 全部工具。新增工具时**必须**同步这里。
+var wantTools = []string{
+	"add_gunsmith_code", "chart_events", "chart_market", "chart_password", "daily_password",
+	"draw_chart", "draw_sticker", "get_sticker_template", "gunsmith_card_list", "gunsmith_code",
+	"list_sticker_templates", "market", "official_news", "poke_user", "recall_user",
+	"remember_note", "send_face", "send_pet", "send_sticker",
+}
+
+// newToolTestBridge 造一个能跑工具的 Bridge：
+// OneBot 指向 httptest 假服务（send/poke 不会真发 QQ），kb/sticker 用临时目录，kkrb 关闭。
+func newToolTestBridge(t *testing.T) *Bridge {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"status":"ok","retcode":0,"data":{"message_id":1}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	cfg := Default()
+	cfg.OneBotAPI = srv.URL
+	cfg.KkrbEnabled = false // 网络类工具只测"关闭"分支
+	cfg.KBDir = filepath.Join(dir, "kb")
+	cfg.KBEnabled = true
+	cfg.StickerDir = filepath.Join(dir, "stickers")
+	cfg.MemoryFile = "" // 纯内存
+	cfg.ProfileEnabled = false
+	cfg.ChartFont = testFontPath()
+	_ = os.MkdirAll(cfg.KBDir, 0o755)
+	_ = os.MkdirAll(cfg.StickerDir, 0o755)
+	return New(cfg)
+}
+
+// testFontPath 找能渲染中文的字体（本地 Windows / 服务器都能跑）。
+func testFontPath() string {
+	for _, p := range []string{`C:\Windows\Fonts\simhei.ttf`, "/usr/share/fonts/chinese/simhei.ttf"} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return ""
+}
+
+func callTool(t *testing.T, b *Bridge, ev *Event, name string, args map[string]any) (string, error) {
+	t.Helper()
+	raw := "{}"
+	if args != nil {
+		bts, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("参数序列化失败: %v", err)
+		}
+		raw = string(bts)
+	}
+	call := ToolCall{}
+	call.Function.Name = name
+	call.Function.Arguments = raw
+	return b.buildTools().exec(toolContext{ev: ev, b: b}, call)
+}
+
+func TestToolRegistryComplete(t *testing.T) {
+	b := newToolTestBridge(t)
+	reg := b.buildTools()
+	got := map[string]bool{}
+	for _, d := range reg.defs {
+		got[d.Function.Name] = true
+	}
+	for _, w := range wantTools {
+		if !got[w] {
+			t.Errorf("工具 %q 没注册（模型永远调不到）", w)
+		}
+	}
+	if len(reg.defs) != len(wantTools) {
+		t.Errorf("注册了 %d 个工具，wantTools 列了 %d 个 —— 增删工具请同步列表", len(reg.defs), len(wantTools))
+	}
+	for _, d := range reg.defs {
+		if _, ok := reg.execs[d.Function.Name]; !ok {
+			t.Errorf("工具 %q 有 schema 但没有 exec 函数", d.Function.Name)
+		}
+	}
+}
+
+func TestToolSchemasValid(t *testing.T) {
+	b := newToolTestBridge(t)
+	for _, d := range b.buildTools().defs {
+		name := d.Function.Name
+		if strings.TrimSpace(d.Function.Description) == "" {
+			t.Errorf("%s: 描述为空", name)
+		}
+		if n := len([]rune(d.Function.Description)); n > 140 {
+			t.Errorf("%s: 描述 %d 字，太长（应 ≤140）", name, n)
+		}
+		params, ok := d.Function.Parameters.(map[string]any)
+		if !ok {
+			t.Errorf("%s: parameters 不是 object", name)
+			continue
+		}
+		if params["type"] != "object" {
+			t.Errorf("%s: parameters.type = %v, want object", name, params["type"])
+		}
+		if _, ok := params["properties"]; !ok {
+			t.Errorf("%s: parameters 缺 properties", name)
+		}
+	}
+}
+
+func TestTool_dailyPassword_closed(t *testing.T) {
+	b := newToolTestBridge(t)
+	got, err := callTool(t, b, &Event{UserID: 1, SelfID: 2}, "daily_password", nil)
+	if err != nil {
+		t.Fatalf("关闭数据源不该报错: %v", err)
+	}
+	if !strings.Contains(got, "关闭") {
+		t.Errorf("应提示已关闭，实际 %q", got)
+	}
+}
+
+func TestTool_market_closed(t *testing.T) {
+	b := newToolTestBridge(t)
+	// 数据源关闭时返回 error 是**设计**：工具失败要让模型知道，而不是编内容
+	for _, kind := range []string{"craft", "material", "ammo", ""} {
+		_, err := callTool(t, b, &Event{UserID: 1, SelfID: 2}, "market", map[string]any{"kind": kind})
+		if err == nil {
+			t.Errorf("kind=%q 数据源关闭应返回错误", kind)
+			continue
+		}
+		if !strings.Contains(err.Error(), "关闭") {
+			t.Errorf("kind=%q 错误信息应说明已关闭，实际 %v", kind, err)
+		}
+	}
+}
+
+func TestTool_charts_closed(t *testing.T) {
+	b := newToolTestBridge(t)
+	// 关闭数据源时返回 error 是设计：宁可报错也不许编数据
+	for _, name := range []string{"chart_password", "chart_market", "chart_events", "draw_chart"} {
+		_, err := callTool(t, b, &Event{UserID: 1, SelfID: 2}, name, map[string]any{})
+		if err == nil {
+			t.Errorf("%s 数据源关闭应返回错误（不能编数据）", name)
+		}
+	}
+}
+
+func TestTool_gunsmith(t *testing.T) {
+	b := newToolTestBridge(t)
+	ev := &Event{UserID: 1, SelfID: 2}
+
+	got, err := callTool(t, b, ev, "gunsmith_code", map[string]any{"weapon": "M700"})
+	if err != nil {
+		t.Fatalf("空库不该报错: %v", err)
+	}
+	if !strings.Contains(got, "没有") {
+		t.Errorf("空库应提示没有，实际 %q", got)
+	}
+
+	card := "keys: M700, M700改枪, M700配装, M700改枪码, M700码\n---\n改枪码：\n\n- 短管红点版：6LKJIG80EU90O684D8QL5\n"
+	if err := os.WriteFile(filepath.Join(b.cfg().KBDir, "改枪码-M700.md"), []byte(card), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = callTool(t, b, ev, "gunsmith_code", map[string]any{"weapon": "M700"})
+	if err != nil {
+		t.Fatalf("查已存在的枪报错: %v", err)
+	}
+	if !strings.Contains(got, "6LKJIG80EU90O684D8QL5") {
+		t.Errorf("应返回码，实际 %q", got)
+	}
+
+	// 列表走的是「汇总卡」（含"目前收录"字样），不是单枪卡——按真实结构造一张
+	summary := "keys: 改枪码, 改枪, 配装, 改枪方案\n---\n目前收录的枪型：\n\n- M700：1 套\n"
+	if err := os.WriteFile(filepath.Join(b.cfg().KBDir, "改枪码-汇总.md"), []byte(summary), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err = callTool(t, b, ev, "gunsmith_card_list", nil)
+	if err != nil {
+		t.Fatalf("列表报错: %v", err)
+	}
+	if !strings.Contains(got, "M700") {
+		t.Errorf("列表应含 M700，实际 %q", got)
+	}
+}
+
+func TestTool_stickerTemplates(t *testing.T) {
+	b := newToolTestBridge(t)
+	ev := &Event{UserID: 1, SelfID: 2}
+	got, err := callTool(t, b, ev, "list_sticker_templates", nil)
+	if err != nil {
+		t.Fatalf("列模板报错: %v", err)
+	}
+	for _, want := range []string{"wave", "starry", "scream", "pearl", "angry"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("模板列表缺 %q:\n%s", want, got)
+		}
+	}
+
+	got, err = callTool(t, b, ev, "get_sticker_template", map[string]any{"name": "wave"})
+	if err != nil {
+		t.Fatalf("取规格报错: %v", err)
+	}
+	if strings.Contains(got, "<svg") {
+		t.Error("不该返回 SVG 源码（模型会照抄）")
+	}
+	if strings.TrimSpace(got) == "" {
+		t.Error("规格为空")
+	}
+}
+
+func TestTool_drawSticker_template(t *testing.T) {
+	b := newToolTestBridge(t)
+	got, err := callTool(t, b, &Event{UserID: 1, SelfID: 2}, "draw_sticker", map[string]any{"template": "wave"})
+	if err != nil {
+		t.Fatalf("模板直出报错: %v", err)
+	}
+	if strings.TrimSpace(got) == "" {
+		t.Error("应返回结果说明")
+	}
+}
+
+func TestTool_sendPet(t *testing.T) {
+	b := newToolTestBridge(t)
+	ev := &Event{MessageType: "private", UserID: 1, SelfID: 2}
+	for _, state := range []string{"", "angry", "生气", "meme-cry"} {
+		got, err := callTool(t, b, ev, "send_pet", map[string]any{"state": state})
+		if err != nil {
+			t.Errorf("state=%q 报错: %v", state, err)
+			continue
+		}
+		if strings.TrimSpace(got) == "" {
+			t.Errorf("state=%q 返回空", state)
+		}
+	}
+	got, err := callTool(t, b, ev, "send_pet", map[string]any{"state": "greet", "deco": "blush,frame", "text": "早"})
+	if err != nil {
+		t.Fatalf("带装饰报错: %v", err)
+	}
+	t.Logf("send_pet(deco): %s", got)
+}
+
+func TestTool_sendSticker_noDir(t *testing.T) {
+	b := newToolTestBridge(t)
+	got, err := callTool(t, b, &Event{MessageType: "private", UserID: 1, SelfID: 2}, "send_sticker", nil)
+	if err != nil {
+		t.Fatalf("空表情目录不该报错: %v", err)
+	}
+	if strings.TrimSpace(got) == "" {
+		t.Error("应返回说明")
+	}
+}
+
+func TestTool_recallAndRemember(t *testing.T) {
+	b := newToolTestBridge(t)
+	ev := &Event{MessageType: "private", UserID: 1001, SelfID: 2}
+	got, err := callTool(t, b, ev, "recall_user", nil)
+	if err != nil {
+		t.Fatalf("recall 报错: %v", err)
+	}
+	if strings.TrimSpace(got) == "" {
+		t.Error("recall 应返回说明")
+	}
+	if _, err := callTool(t, b, ev, "remember_note", map[string]any{"note": "喜欢 M700"}); err != nil {
+		t.Fatalf("remember 报错: %v", err)
+	}
+	got, err = callTool(t, b, ev, "recall_user", nil)
+	if err != nil {
+		t.Fatalf("recall 报错: %v", err)
+	}
+	if !strings.Contains(got, "M700") {
+		t.Errorf("recall 应含刚记的笔记，实际 %q", got)
 	}
 }

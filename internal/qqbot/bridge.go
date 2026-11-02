@@ -314,6 +314,13 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 			"，要提到他们就直呼其名，别念 QQ 号）"
 	}
 
+	// 限速：放在**路由层之前**，让所有回复路径（表情/指令/占卜/立绘/模型）都受约束。
+	// 之前放在指令之后，占卜/锐评会调模型却不受限速约束，可被刷网关额度。
+	if !b.allow(ev.UserID) {
+		log.Printf("[qqbot] rate limited user=%d(%s)", ev.UserID, name)
+		return
+	}
+
 	// 表情包：命中关键词就发一张（不消耗模型额度）
 	if b.matchesSticker(text) {
 		b.state.note(RecentEvent{Time: time.Now(), Type: ev.MessageType, Group: ev.GroupID,
@@ -337,10 +344,6 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 				}
 			})
 		}
-		return
-	}
-	if !b.allow(ev.UserID) {
-		log.Printf("[qqbot] rate limited user=%d(%s)", ev.UserID, name)
 		return
 	}
 	// 先记下这次发言（人设记忆），再生成回复。

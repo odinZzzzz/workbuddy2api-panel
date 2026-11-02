@@ -36,6 +36,14 @@ type UserMemory struct {
 	// Affinity 好感度 -100~100：低=更刻薄，高=勉强认可。由确定性规则增减（不调模型）。
 	Affinity int `json:"affinity,omitempty"`
 
+	// NoteTimes 与 Notes 一一对应：第 i 句原话是什么时候说的。
+	// 有了它模型才知道"他昨天说过 X"，而不是把旧话当成刚说的。
+	NoteTimes []time.Time `json:"note_times,omitempty"`
+	// HourHist 各小时（0-23）的发言次数，用来推断作息（夜猫子/早起型）。
+	HourHist [24]int32 `json:"hour_hist,omitempty"`
+	// Traits 从对话里归纳出的特征标签（如「夜猫子」「爱问配置」），由 remember_note 写入。
+	Traits []string `json:"traits,omitempty"`
+
 	// 以下来自 OneBot get_stranger_info 的静态画像（一天拉一次，见 profile.go）
 	QQLevel   int       `json:"qq_level,omitempty"`
 	Sign      string    `json:"sign,omitempty"`
@@ -111,14 +119,23 @@ func (m *Memory) Observe(uid int64, nick, text string) {
 	}
 	u.LastSeen = now
 	u.Count++
+	// 作息直方图：只统计"几点说话"，用来给模型一个"这人什么时段出没"的印象
+	if now.Hour() >= 0 && now.Hour() < 24 {
+		u.HourHist[now.Hour()]++
+	}
 	if t := strings.TrimSpace(text); t != "" {
 		// 单条截断：记忆是给人设用的提示，不是聊天归档
 		if r := []rune(t); len(r) > 60 {
 			t = string(r[:60]) + "…"
 		}
 		u.Notes = append(u.Notes, t)
+		u.NoteTimes = append(u.NoteTimes, now)
 		if len(u.Notes) > m.notes {
 			u.Notes = u.Notes[len(u.Notes)-m.notes:]
+			// 时间戳跟着一起裁，保持一一对应
+			if len(u.NoteTimes) > m.notes {
+				u.NoteTimes = u.NoteTimes[len(u.NoteTimes)-m.notes:]
+			}
 		}
 	}
 	m.dirty = true
@@ -129,7 +146,8 @@ func (m *Memory) Describe(uid int64) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	u := m.users[uid]
-	if u == nil || (u.Count == 0 && len(u.Notes) == 0) {
+	// 只有特点标签、还没说过话的人也算"有记忆"（否则 AddTrait 写了却不显示）
+	if u == nil || (u.Count == 0 && len(u.Notes) == 0 && len(u.Traits) == 0) {
 		return ""
 	}
 	// 压成一行：这段每轮都进 system，写得越长越贵，也越容易把语气带跑。
@@ -139,13 +157,33 @@ func (m *Memory) Describe(uid int64) string {
 	if name == "" {
 		name = "（无名）"
 	}
+	now := time.Now()
 	fmt.Fprintf(&b, "【记忆】%s，第 %d 次说话", name, u.Count)
 	if u.Affinity > 0 {
 		fmt.Fprintf(&b, "，好感 %d/100（%s）", u.Affinity, AffinityTier(u.Affinity))
 	}
+	// 时间线：上次什么时候来的 + 作息特征（模型据此判断"是不是好久没见"）
+	if !u.LastSeen.IsZero() {
+		fmt.Fprintf(&b, "。上次说话 %s（%s）", relTime(u.LastSeen, now), clockLabel(u.LastSeen))
+	}
+	if pat := u.ActivePattern(); pat != "" {
+		fmt.Fprintf(&b, "，%s", pat)
+	}
+	if len(u.Traits) > 0 {
+		fmt.Fprintf(&b, "。特点：%s", strings.Join(u.Traits, "、"))
+	}
+	// 原话带时间戳：让模型知道哪句是旧的
 	if len(u.Notes) > 0 {
 		b.WriteString("。他说过：")
-		b.WriteString(strings.Join(u.Notes, "；"))
+		parts := make([]string, 0, len(u.Notes))
+		for i, n := range u.Notes {
+			if i < len(u.NoteTimes) && !u.NoteTimes[i].IsZero() {
+				parts = append(parts, fmt.Sprintf("「%s」(%s)", n, relTime(u.NoteTimes[i], now)))
+			} else {
+				parts = append(parts, "「"+n+"」")
+			}
+		}
+		b.WriteString(strings.Join(parts, "；"))
 	}
 	if line := u.ProfileLine(); line != "" {
 		b.WriteString("。印象：")
@@ -332,5 +370,117 @@ func (m *Memory) SetProfile(p Profile) {
 		u.Avatar = p.Avatar
 	}
 	u.ProfileAt = time.Now()
+	m.dirty = true
+}
+
+// relTime 把时间压成"人话"的相对说法（记忆里每轮都进 system，必须短）。
+func relTime(t, now time.Time) string {
+	d := now.Sub(t)
+	switch {
+	case d < 0:
+		return "刚刚"
+	case d < time.Minute:
+		return "刚刚"
+	case d < time.Hour:
+		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d 小时前", int(d.Hours()))
+	case d < 30*24*time.Hour:
+		return fmt.Sprintf("%d 天前", int(d.Hours()/24))
+	default:
+		return t.Format("2006-01-02")
+	}
+}
+
+// clockLabel 把时刻说成"凌晨 2 点 / 下午 3 点"。
+func clockLabel(t time.Time) string {
+	h := t.Hour()
+	switch {
+	case h < 5:
+		return fmt.Sprintf("凌晨 %d 点", h)
+	case h < 9:
+		return fmt.Sprintf("早上 %d 点", h)
+	case h < 12:
+		return fmt.Sprintf("上午 %d 点", h)
+	case h < 14:
+		return fmt.Sprintf("中午 %d 点", h)
+	case h < 18:
+		return fmt.Sprintf("下午 %d 点", h)
+	case h < 23:
+		return fmt.Sprintf("晚上 %d 点", h)
+	default:
+		return "深夜 23 点"
+	}
+}
+
+// ActivePattern 从作息直方图推断"这人什么时段出没"（样本太少就不说，避免瞎猜）。
+func (u *UserMemory) ActivePattern() string {
+	var total int32
+	for _, v := range u.HourHist {
+		total += v
+	}
+	if total < 3 {
+		return ""
+	}
+	night, morning, noon := int32(0), int32(0), int32(0)
+	for h := 0; h < 24; h++ {
+		v := u.HourHist[h]
+		switch {
+		case h < 6 || h >= 23:
+			night += v
+		case h < 12:
+			morning += v
+		default:
+			noon += v
+		}
+	}
+	// 找峰值小时（并列取最早）
+	peak, peakV := 0, int32(-1)
+	for h := 0; h < 24; h++ {
+		if u.HourHist[h] > peakV {
+			peak, peakV = h, u.HourHist[h]
+		}
+	}
+	ratio := func(v int32) float64 { return float64(v) / float64(total) }
+	switch {
+	case ratio(night) >= 0.5:
+		return fmt.Sprintf("夜猫子（常在 %d 点出没）", peak)
+	case ratio(morning) >= 0.5:
+		return fmt.Sprintf("早起型（常在 %d 点出没）", peak)
+	case ratio(noon) >= 0.8:
+		return fmt.Sprintf("白天出没（常在 %d 点）", peak)
+	default:
+		return fmt.Sprintf("常在 %d 点出没", peak)
+	}
+}
+
+// AddTrait 给某人加一个特征标签（去重、限量 6 个、单个 ≤12 字）。
+//
+// 与 Notes 的区别：Notes 是"他说过的原话"，Traits 是"归纳出的特点"，
+// 后者更省 token，也更适合放进 system 让模型快速建立印象。
+func (m *Memory) AddTrait(uid int64, trait string) {
+	trait = strings.TrimSpace(trait)
+	if uid == 0 || trait == "" {
+		return
+	}
+	if r := []rune(trait); len(r) > 12 {
+		trait = string(r[:12])
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	u := m.users[uid]
+	if u == nil {
+		u = &UserMemory{UID: uid, FirstSeen: time.Now()}
+		m.users[uid] = u
+	}
+	for _, t := range u.Traits {
+		if t == trait {
+			return
+		}
+	}
+	u.Traits = append(u.Traits, trait)
+	if len(u.Traits) > 6 {
+		u.Traits = u.Traits[len(u.Traits)-6:]
+	}
 	m.dirty = true
 }
