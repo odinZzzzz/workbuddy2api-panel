@@ -134,6 +134,19 @@ func (b *Bridge) Close() error {
 	return b.mem.Flush()
 }
 
+// FlushMemory 主动落盘记忆（供**定时器**周期调用）。
+//
+// 为什么需要：Flush 原来只在 Close（优雅退出）时执行，进程被 kill -9 / OOM
+// 会丢掉自上次落盘以来的全部观察——而 memory.go 注释写的"崩溃最多丢几秒"
+// 并不成立（实测：01:15 写入的 trait，磁盘上要等到下次重启才出现）。
+// 用 Close 做周期调用不合适（它会连其他资源一起关），所以单开一个方法。
+func (b *Bridge) FlushMemory() error {
+	if b.mem == nil {
+		return nil
+	}
+	return b.mem.Flush()
+}
+
 // Handler 返回 HTTP 路由：POST /onebot 收事件，GET /healthz 健康检查。
 func (b *Bridge) Handler() http.Handler {
 	mux := http.NewServeMux()

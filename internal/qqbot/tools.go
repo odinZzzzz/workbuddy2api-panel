@@ -623,7 +623,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return tc.b.summaryOf(tc.ev, "", nil), nil
 		})
 
-	add("remember_note", "往对这个人的记忆里追加一条笔记（比如他的偏好、身份、约定）。简短一句话。",
+	add("remember_note", "往对这个人的记忆里追加一条笔记（偏好/身份/约定）。以「特点：」开头会记为特征标签。",
 		obj(map[string]any{
 			"note": map[string]any{"type": "string", "description": "要记住的一句话，≤60 字"},
 		}, "note"),
@@ -639,6 +639,14 @@ func (b *Bridge) buildTools() *toolRegistry {
 				return "空笔记，忽略", nil
 			}
 			if tc.b.mem != nil {
+				// 「特点：XXX」→ 写进特征标签（Describe 里单列一行，比原话省 token）；
+				// 其余 → 当普通笔记。复用同一个参数，不额外占 schema 预算。
+				if trait := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(note, "特点："), "特点:")); trait != note {
+					if trait != "" {
+						tc.b.mem.AddTrait(tc.ev.UserID, trait)
+						return "记下了他的特点", nil
+					}
+				}
 				tc.b.mem.Observe(tc.ev.UserID, "", "[笔记] "+note)
 			}
 			return "记住了", nil

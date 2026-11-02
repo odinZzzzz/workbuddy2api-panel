@@ -168,6 +168,16 @@ func testFontPath() string {
 	return ""
 }
 
+// resetKBCache 清掉 kb 目录缓存。
+//
+// 必须清：loadKBDir 按「目录 mtime」判缓存，而 Windows 目录 mtime 精度有限，
+// 同一秒内写完文件再读可能 mtime 没变 → 命中旧缓存 → 测试偶发失败（踩过）。
+func resetKBCache() {
+	kbDirCache.mu.Lock()
+	kbDirCache.dir = ""
+	kbDirCache.mu.Unlock()
+}
+
 func callTool(t *testing.T, b *Bridge, ev *Event, name string, args map[string]any) (string, error) {
 	t.Helper()
 	raw := "{}"
@@ -283,6 +293,7 @@ func TestTool_gunsmith(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(b.cfg().KBDir, "改枪码-M700.md"), []byte(card), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	resetKBCache()
 	got, err = callTool(t, b, ev, "gunsmith_code", map[string]any{"weapon": "M700"})
 	if err != nil {
 		t.Fatalf("查已存在的枪报错: %v", err)
@@ -296,6 +307,7 @@ func TestTool_gunsmith(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(b.cfg().KBDir, "改枪码-汇总.md"), []byte(summary), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	resetKBCache()
 	got, err = callTool(t, b, ev, "gunsmith_card_list", nil)
 	if err != nil {
 		t.Fatalf("列表报错: %v", err)
@@ -391,5 +403,29 @@ func TestTool_recallAndRemember(t *testing.T) {
 	}
 	if !strings.Contains(got, "M700") {
 		t.Errorf("recall 应含刚记的笔记，实际 %q", got)
+	}
+}
+
+// 「特点：」前缀 → 写进特征标签（而不是普通笔记），并出现在 Describe 里。
+func TestTool_rememberTrait(t *testing.T) {
+	b := newToolTestBridge(t)
+	ev := &Event{MessageType: "private", UserID: 2002, SelfID: 2}
+	got, err := callTool(t, b, ev, "remember_note", map[string]any{"note": "特点：爱问配置"})
+	if err != nil {
+		t.Fatalf("记特点报错: %v", err)
+	}
+	if !strings.Contains(got, "特点") {
+		t.Errorf("应确认记的是特点，实际 %q", got)
+	}
+	u, ok := b.mem.Lookup(2002)
+	if !ok || len(u.Traits) == 0 {
+		t.Fatalf("Traits 未写入: %+v", u)
+	}
+	if u.Traits[0] != "爱问配置" {
+		t.Errorf("trait = %q, want 爱问配置", u.Traits[0])
+	}
+	d := b.mem.Describe(2002)
+	if !strings.Contains(d, "特点：") || !strings.Contains(d, "爱问配置") {
+		t.Errorf("Describe 应含特点:\n%s", d)
 	}
 }

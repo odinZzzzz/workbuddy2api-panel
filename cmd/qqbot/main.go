@@ -49,6 +49,23 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// 记忆定时落盘：Flush 原来只在优雅退出时跑，崩溃就全丢。
+	// 30 秒刷一次，崩溃最多丢 30 秒的观察。
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := br.FlushMemory(); err != nil {
+					log.Printf("qqbot: 定时落盘记忆失败: %v", err)
+				}
+			}
+		}
+	}()
+
 	go func() {
 		<-ctx.Done()
 		if err := br.Close(); err != nil {
