@@ -431,11 +431,14 @@ func (b *Bridge) buildTools() *toolRegistry {
 			if text == "" {
 				return "没说内容", nil
 			}
-			mp3, cached, err := tc.b.ttsFetch(text)
+			mp3, cached, available, err := tc.b.ttsFetch(text)
 			if err != nil {
 				return "", err
 			}
 			if !cached {
+				if len(available) > 0 {
+					return "这句没预录。能说的是：" + strings.Join(available, " / "), nil
+				}
 				return "这句没预录，发不了语音（只能用文字）", nil
 			}
 			if err := tc.b.sendVoice(tc.ev, mp3); err != nil {

@@ -458,6 +458,7 @@ func TestTool_sendVoice(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusAccepted) // 未预录
+			_, _ = w.Write([]byte(`{"available":["跪下。","滚。"]}`))
 		default:
 			w.WriteHeader(404)
 		}
@@ -489,6 +490,10 @@ func TestTool_sendVoice(t *testing.T) {
 	}
 	if !strings.Contains(got, "没预录") {
 		t.Errorf("应提示没预录，实际 %q", got)
+	}
+	// 未命中时应把可用台词回给模型，让它换一句
+	if !strings.Contains(got, "跪下") {
+		t.Errorf("应列出可用台词，实际 %q", got)
 	}
 
 	// 空文本

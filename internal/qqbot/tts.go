@@ -30,24 +30,24 @@ const ttsTimeout = 20 * time.Second
 
 // ttsFetch 调 TTS 网关取语音。
 //
-// 返回 (mp3 字节, 是否命中缓存, error)：
-//   - 命中 → (data, true, nil)
-//   - 未预录 → (nil, false, nil)（网关回 202）
-//   - 出错 → (nil, false, err)
-func (b *Bridge) ttsFetch(text string) ([]byte, bool, error) {
+// 返回 (音频字节, 是否命中缓存, 已预录台词清单, error)：
+//   - 命中 → (data, true, nil, nil)
+//   - 未预录 → (nil, false, available, nil)（网关回 202，available 让模型自我纠正）
+//   - 出错 → (nil, false, nil, err)
+func (b *Bridge) ttsFetch(text string) ([]byte, bool, []string, error) {
 	base := strings.TrimRight(strings.TrimSpace(b.cfg().TTSURL), "/")
 	if base == "" {
-		return nil, false, errors.New("语音未启用（tts_url 为空）")
+		return nil, false, nil, errors.New("语音未启用（tts_url 为空）")
 	}
 	body, err := json.Marshal(map[string]string{"text": text})
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), ttsTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/tts", bytes.NewReader(body))
 	if err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if tok := strings.TrimSpace(b.cfg().TTSToken); tok != "" {
@@ -55,7 +55,7 @@ func (b *Bridge) ttsFetch(text string) ([]byte, bool, error) {
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return nil, false, fmt.Errorf("TTS 请求失败: %w", err)
+		return nil, false, nil, fmt.Errorf("TTS 请求失败: %w", err)
 	}
 	defer resp.Body.Close()
 
@@ -63,23 +63,28 @@ func (b *Bridge) ttsFetch(text string) ([]byte, bool, error) {
 	case http.StatusOK:
 		data, err := io.ReadAll(io.LimitReader(resp.Body, ttsMaxBytes+1))
 		if err != nil {
-			return nil, false, err
+			return nil, false, nil, err
 		}
 		if len(data) > ttsMaxBytes {
-			return nil, false, errors.New("语音过大")
+			return nil, false, nil, errors.New("语音过大")
 		}
 		if len(data) == 0 {
-			return nil, false, errors.New("语音为空")
+			return nil, false, nil, errors.New("语音为空")
 		}
-		return data, true, nil
+		return data, true, nil, nil
 	case http.StatusAccepted:
-		// 202 = 未预录，已入队。bot 不等（生成要 90 秒），直接告诉模型"没录"。
-		return nil, false, nil
+		// 202 = 未预录，已入队。bot 不等（生成要 90 秒），把已预录的清单回给模型，
+		// 让它换一句能说的——否则它会一直重复同一个错句子。
+		var body2 struct {
+			Available []string `json:"available"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 8<<10)).Decode(&body2)
+		return nil, false, body2.Available, nil
 	case http.StatusUnauthorized:
-		return nil, false, errors.New("TTS 鉴权失败（token 不对）")
+		return nil, false, nil, errors.New("TTS 鉴权失败（token 不对）")
 	default:
 		b2, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, false, fmt.Errorf("TTS 返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(b2)))
+		return nil, false, nil, fmt.Errorf("TTS 返回 %d: %s", resp.StatusCode, strings.TrimSpace(string(b2)))
 	}
 }
 
