@@ -515,3 +515,58 @@ func TestTool_sendVoice_notConfigured(t *testing.T) {
 		t.Errorf("错误信息应说明未启用，实际 %v", err)
 	}
 }
+
+// 意图明确（一次性数据工具）拿到结果后，下一轮必须摘掉工具——
+// 防止模型反复调同一个工具，白烧轮次和延迟。
+func TestToolLoopDefinitiveShortCircuit(t *testing.T) {
+	var mu sync.Mutex
+	round := 0
+	sawToolsOnSecond := true
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			Tools []any `json:"tools"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		mu.Lock()
+		round++
+		cur := round
+		hasTools := len(payload.Tools) > 0
+		if cur == 2 {
+			sawToolsOnSecond = hasTools
+		}
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if cur == 1 {
+			// 第一轮：调 gunsmith_code（definitive 工具）
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"","tool_calls":[
+				{"id":"c1","type":"function","function":{"name":"gunsmith_code","arguments":"{\"weapon\":\"M700\"}"}}]}}]}`)
+			return
+		}
+		// 第二轮：应已无工具，直接给答案
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"M700 就这一套。"}}]}`)
+	}))
+	defer gw.Close()
+
+	cfg := Default()
+	cfg.GatewayBase = gw.URL
+	cfg.MemoryFile = ""
+	cfg.ProfileEnabled = false
+	cfg.KBDir = t.TempDir()
+	cfg.KBEnabled = true
+	b := New(cfg)
+	ev := &Event{MessageType: "private", UserID: 1001, SelfID: 2}
+	ans, err := b.chat("private:1001", ev, "M700 改枪码", nil, "", nil)
+	if err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	if !strings.Contains(ans, "M700") {
+		t.Errorf("应返回答案，得到 %q", ans)
+	}
+	if sawToolsOnSecond {
+		t.Error("第二轮仍带了工具：definitive 工具拿到结果后应摘掉 tools")
+	}
+	if round != 2 {
+		t.Errorf("应恰好两轮，实际 %d", round)
+	}
+}

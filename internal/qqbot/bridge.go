@@ -527,12 +527,19 @@ func (b *Bridge) chat(key string, ev *Event, userText string, atTargets []int64,
 	}
 
 	answer := ""
+	// definitive 一旦为真，说明已经拿到"一次性给全"的数据（改枪码/密码/行情…），
+	// 下一轮就不再提供工具，强制模型直接成文——避免它反复调同一个工具画蛇添足。
+	definitive := false
 	for i := 0; i <= rounds; i++ {
-		msg, err := b.doChat(msgs, tools)
+		useTools := tools
+		if definitive {
+			useTools = nil
+		}
+		msg, err := b.doChat(msgs, useTools)
 		if err != nil {
 			return "", err
 		}
-		if len(msg.ToolCalls) == 0 || tools == nil {
+		if len(msg.ToolCalls) == 0 || useTools == nil {
 			answer = strings.TrimSpace(msg.Content)
 			break
 		}
@@ -545,6 +552,9 @@ func (b *Bridge) chat(key string, ev *Event, userText string, atTargets []int64,
 				log.Printf("[qqbot] tool %s 失败: %v", call.Function.Name, e)
 			}
 			msgs = append(msgs, chatMsg{Role: "tool", Content: res, ToolCallID: call.ID})
+			if definitiveTools[call.Function.Name] && e == nil {
+				definitive = true
+			}
 		}
 		if i == rounds {
 			// 轮数用尽：再要一次纯文本收尾，别把"我要调工具"当回复发出去
@@ -569,6 +579,18 @@ func (b *Bridge) chat(key string, ev *Event, userText string, atTargets []int64,
 	}
 	b.appendHistory(key, userText, answer)
 	return answer, nil
+}
+
+// definitiveTools 调一次就能给出完整答案的工具（数据类/查询类）。
+//
+// 为什么单独标出来：模型有时拿到结果还会再调一次（或换个工具再问一遍），
+// 白烧一轮 token 和延迟。命中这些工具后下一轮直接摘掉工具，逼它成文。
+// 注意：send_* 类不在内——它们本来就不需要"再查一次"，靠无工具调用自然跳出。
+var definitiveTools = map[string]bool{
+	"gunsmith_code": true, "gunsmith_card_list": true, "daily_password": true,
+	"market": true, "official_news": true,
+	"chart_password": true, "chart_market": true, "chart_events": true, "draw_chart": true,
+	"recall_user": true, "list_sticker_templates": true, "get_sticker_template": true,
 }
 
 // chatRespMsg 网关返回的 assistant 消息（含工具请求）。
@@ -1248,7 +1270,13 @@ const layoutGuide = `【回复长度】
 【码必须完整】改枪码/分享码要**一位不差地原样输出**，禁止用「…」「等等」省略或缩写，
 码少一位就导入失败。多套码就分行列全。
 
-【表情】偶尔 send_face 或 emoji，别每句都发。`
+【表情】偶尔 send_face 或 emoji，别每句都发。
+
+【自检】发出去之前过一遍：
+①事实：数字/码/时间/赛事有工具结果支撑吗？没有就说查不到，不许猜。
+②影响：会不会发错人、刷屏、说到政治/隐私/人身？会就别发。
+③表达：他要的是答案、是动作、还是听本王说话？别答非所问。
+④代价：工具能一次取全就别拆成三次问；没必要的话别调工具。`
 
 // kkrbOverview 取 kkrb 概览数据（统一缓存入口，供各市场工具复用）。
 func (b *Bridge) kkrbOverview() (*KkrbOverview, error) {

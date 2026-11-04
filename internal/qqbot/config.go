@@ -205,7 +205,7 @@ func Default() Config {
 		// 默认把思考开到当前模型的最高档（deepseek-v4-flash 支持 low/high/xhigh）。
 		ReasoningEffort: "xhigh",
 		ToolsEnabled:    true,
-		MaxToolRounds:   3,
+		MaxToolRounds:   5,
 		ProfileEnabled:  true,
 		StickerCommand:  []string{"表情", "来个表情", "发表情"},
 		PokeBack:        true,
@@ -271,7 +271,7 @@ func (c *Config) normalize() {
 		c.AttackKeywords = []string{"傻逼", "煞笔", "智障", "弱智", "你妈", "去死", "滚蛋", "狗东西", "人工智障", "蠢货"}
 	}
 	if c.MaxToolRounds <= 0 {
-		c.MaxToolRounds = 3
+		c.MaxToolRounds = 5
 	}
 	if c.StickerCommand == nil {
 		c.StickerCommand = []string{"表情", "来个表情", "发表情"}
