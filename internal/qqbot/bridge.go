@@ -444,7 +444,9 @@ func (b *Bridge) reply(ev *Event, key, name, text string, atTargets []int64, pro
 	if strings.TrimSpace(answer) == "" {
 		return
 	}
-	log.Printf("[qqbot] reply → %s: %s", key, truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 120))
+	// 日志截断放宽到 400：120 太短，长回复（赛季任务/改枪码）在日志里看不出是否完整，
+	// 排查"发出去没/截断没"时反而要重启改代码。400 足够看清结构又不至于刷屏。
+	log.Printf("[qqbot] reply → %s: %s", key, truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 400))
 	if err := b.send(ev, answer); err != nil {
 		b.sendFailures.Add(1)
 		log.Printf("[qqbot] send failed key=%s: %v", key, err)
