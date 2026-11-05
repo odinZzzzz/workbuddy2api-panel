@@ -43,7 +43,12 @@ type gateState struct {
 	until time.Time
 	// hits 统计该会话被激活次数（后台观测用）
 	hits int
+	// recent 最近几条消息（房间级），用于判断激活词是"在叫 bot"还是"顺口提到"。
+	recent []string
 }
+
+// gateRecentMax 保留多少条最近消息做上下文判断（用户要求 10 条）。
+const gateRecentMax = 10
 
 // Gate 会话闸门。
 type Gate struct {
@@ -84,6 +89,13 @@ func (g *Gate) Decide(cfg Config, key, text string, atBot bool) Decision {
 	if st == nil {
 		st = &gateState{}
 		g.states[key] = st
+	}
+	// 记录最近消息（房间级上下文）：判断"是不是在叫 bot"要用到。
+	if t := strings.TrimSpace(text); t != "" {
+		st.recent = append(st.recent, t)
+		if len(st.recent) > gateRecentMax {
+			st.recent = st.recent[len(st.recent)-gateRecentMax:]
+		}
 	}
 
 	hasKeyword := func(list []string) bool {
@@ -142,8 +154,16 @@ func (g *Gate) Decide(cfg Config, key, text string, atBot bool) Decision {
 		return Decision{Allow: false, Mode: modeSilent.String(), Reason: "interrupted", Until: st.until}
 	}
 
-	// 4) 空闲：被 @ 或命中激活词 → 激活
-	if atBot || hasKeyword(cfg.ActivationKeywords) {
+	// 4) 空闲：被 @ 或命中激活词（且语义上是在叫它）→ 激活
+	//
+	// 为什么要看语义：激活词表里有「我去」这种日常感叹词，光靠关键词会把
+	// "我去，这什么鬼" 也当成召唤；反过来 "小八嘎的视频真好看" 也不是在叫它。
+	// 判断用最近几条消息 + 当前句式的组合，见 looksLikeSummon。
+	summon := atBot
+	if !summon && hasKeyword(cfg.ActivationKeywords) {
+		summon = looksLikeSummon(st.recent, text, cfg.ActivationKeywords)
+	}
+	if summon {
 		st.mode = modeActive
 		st.hits++
 		st.until = now.Add(time.Duration(cfg.ActivationWindowSeconds) * time.Second)
@@ -187,4 +207,78 @@ func (g *Gate) Reset(key string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	delete(g.states, key)
+}
+
+// interjectionKeywords 日常感叹类激活词：单独出现基本不是叫人。
+// 配置里默认激活词含「我去」——不加这条会把"我去，这什么鬼"全当成召唤。
+var interjectionKeywords = map[string]bool{
+	"我去": true, "我靠": true, "哎哟": true, "卧槽": true, "我的天": true,
+}
+
+// looksLikeSummon 判断消息里的激活词是「在叫 bot」还是「顺口提到」。
+//
+// 规则（从明确到模糊）：
+//  1. 明确提及 → 不算：「X的」「X真/好/太/很」「看了X」「听说X」
+//  2. 明确召唤 → 算：「在吗」「出来」「叫」「帮」「查」「问」「呢」
+//  3. 纯感叹词（如「我去」）单独出现 → 不算
+//  4. 极短消息（≤6 字，基本只有称呼）→ 算
+//  5. 模糊长句 → 看最近几条：前文在聊 bot 就算，否则不算（宁可漏激活也别误激活）
+func looksLikeSummon(recent []string, text string, keywords []string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	hit := ""
+	for _, k := range keywords {
+		k = strings.ToLower(strings.TrimSpace(k))
+		if k != "" && strings.Contains(lower, k) {
+			hit = k
+			break
+		}
+	}
+	if hit == "" {
+		return false
+	}
+
+	// 1) 明确提及（在聊 bot 本身，不是叫它）
+	for _, suffix := range []string{"的", "真", "好", "太", "很", "挺", "最"} {
+		if strings.Contains(lower, hit+suffix) {
+			return false
+		}
+	}
+	for _, prefix := range []string{"看了", "听说", "关注", "提到", "上次"} {
+		if strings.Contains(lower, prefix+hit) {
+			return false
+		}
+	}
+
+	// 2) 明确召唤
+	for _, s := range []string{"在吗", "在不在", "出来", "滚出来", "叫", "帮", "查", "问", "呢", "来一下"} {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+
+	// 3) 感叹类激活词（"我去"这种日常感叹）：默认不算召唤。
+	//    注意不能按"消息长度"判——那会误伤「小八嘎」这种真称呼。
+	//    真要用它叫人时通常带"帮我/查/问"（已在规则 2 返回 true）。
+	if interjectionKeywords[hit] {
+		return false
+	}
+
+	// 4) 极短消息 ≈ 只有称呼
+	if len([]rune(lower)) <= 6 {
+		return true
+	}
+
+	// 5) 模糊：前文在聊 bot 才算
+	for _, r := range recent {
+		rl := strings.ToLower(r)
+		for _, k := range keywords {
+			if strings.Contains(rl, strings.ToLower(strings.TrimSpace(k))) {
+				return true
+			}
+		}
+	}
+	return false
 }
