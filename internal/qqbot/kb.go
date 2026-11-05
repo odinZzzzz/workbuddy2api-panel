@@ -9,7 +9,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 )
 
 // kb.go —— 三角洲行动知识库（预设，可扩展）。
@@ -138,11 +137,15 @@ func matchKBIn(entries []KBEntry, text string, limit int) []KBEntry {
 	return out
 }
 
-// kbDirCache 外部知识库缓存（按目录 mtime 失效）。
+// kbDirCache 外部知识库缓存（按目录签名失效）。
+//
+// 为什么不用"目录 mtime"：**覆盖写同名文件不会改目录 mtime**（只有新建/删除才改），
+// 导致改了卡片内容却仍读旧缓存——实测踩过：更新卡战备的 keys 后 bot 一直查不到，
+// 重启才生效。改用「文件数 + 各文件 mtime/size 的聚合哈希」做签名。
 var kbDirCache struct {
 	mu      sync.Mutex
 	dir     string
-	mtime   time.Time
+	sig     string
 	entries []KBEntry
 }
 
@@ -155,17 +158,42 @@ var kbDirCache struct {
 //	正文可以多行……
 //
 // 目录 mtime 变了才重读，避免每条消息都扫盘。
+// dirSignature 计算目录内容签名：文件数 + 每个 .md 的 mtime/size 聚合。
+// 覆盖写同名文件会改变 size 或 mtime → 签名变化 → 缓存失效（这是关键）。
+func dirSignature(dir string) (string, bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	var n int
+	var h uint64 = 1469598103934665603 // FNV offset
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		n++
+		// 混入 size 与 mtime（纳秒），逐项扰动哈希
+		v := uint64(info.Size())<<20 ^ uint64(info.ModTime().UnixNano())
+		h ^= v + 0x9e3779b97f4a7c15 + (h << 6) + (h >> 2)
+	}
+	return fmt.Sprintf("%d-%d", n, h), true
+}
+
 func loadKBDir(dir string) []KBEntry {
 	if strings.TrimSpace(dir) == "" {
 		return nil
 	}
-	info, err := os.Stat(dir)
-	if err != nil {
+	sig, ok := dirSignature(dir)
+	if !ok {
 		return nil
 	}
 	kbDirCache.mu.Lock()
 	defer kbDirCache.mu.Unlock()
-	if kbDirCache.dir == dir && kbDirCache.mtime.Equal(info.ModTime()) {
+	if kbDirCache.dir == dir && kbDirCache.sig == sig {
 		return kbDirCache.entries
 	}
 	entries, err := os.ReadDir(dir)
@@ -203,7 +231,7 @@ func loadKBDir(dir string) []KBEntry {
 		out = append(out, KBEntry{Keys: keys, Text: body})
 	}
 	kbDirCache.dir = dir
-	kbDirCache.mtime = info.ModTime()
+	kbDirCache.sig = sig
 	kbDirCache.entries = out
 	return out
 }
