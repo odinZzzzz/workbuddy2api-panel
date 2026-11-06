@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 )
 
 var flushInterval = 5 * time.Second
@@ -89,7 +90,7 @@ func (p *Pool) startFlusher() {
 	// stopCh 同步登记，Close 才能可靠停止（New 与 startFlusher 之间无并发窗口）。
 	p.stopCh = stopCh
 	interval := flushInterval
-	go func() {
+	safego.Go("pool persist loop", func() {
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
@@ -104,7 +105,7 @@ func (p *Pool) startFlusher() {
 				return
 			}
 		}
-	}()
+	})
 }
 
 // Flush 同步把内存状态落盘（幂等：无变更不写盘）。供进程退出前调用。

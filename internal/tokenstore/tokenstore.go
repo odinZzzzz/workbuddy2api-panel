@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"os"
 	"path/filepath"
 	"sort"
@@ -176,7 +177,7 @@ func (s *Store) load() error {
 // startFlusher 后台按 flushEvery 合并落盘（只有脏了才写）。
 func (s *Store) startFlusher() {
 	s.stop = make(chan struct{})
-	go func() {
+	safego.Go("tokenstore refresh", func() {
 		t := time.NewTicker(s.flushEvery)
 		defer t.Stop()
 		for {
@@ -193,7 +194,7 @@ func (s *Store) startFlusher() {
 				s.mu.Unlock()
 			}
 		}
-	}()
+	})
 }
 
 // Flush 立刻把内存中的脏数据落盘（优雅退出时调用）。

@@ -22,6 +22,7 @@ import (
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 )
 
 // ErrKind 错误分类，pool 据此决定冷却时长。
@@ -1346,14 +1347,14 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 	}
 	enterpriseCh := make(chan probeResult, 1)
 	v3Ch := make(chan probeResult, 1)
-	go func() {
+	safego.Go("client async", func() {
 		infos, err := c.fetchEnterpriseModels(a)
 		enterpriseCh <- probeResult{infos, err}
-	}()
-	go func() {
+	})
+	safego.Go("upstream probe b", func() {
 		infos, err := c.fetchV3Models(a)
 		v3Ch <- probeResult{infos, err}
-	}()
+	})
 	enterprise := <-enterpriseCh
 	v3 := <-v3Ch
 	if enterprise.err != nil && v3.err != nil {

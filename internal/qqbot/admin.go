@@ -3,6 +3,7 @@ package qqbot
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"io"
 	"log"
 	"net"
@@ -326,12 +327,12 @@ func (b *Bridge) StartAdmin() error {
 		return fmt.Errorf("admin_listen=%s 但 admin_token 为空：拒绝把无鉴权的后台暴露出去", addr)
 	}
 	srv := &http.Server{Addr: addr, Handler: b.AdminHandler(), ReadHeaderTimeout: 10 * time.Second}
-	go func() {
+	safego.Go("qqbot admin", func() {
 		log.Printf("[qqbot] admin 后台: http://%s/admin （token %s）", addr, maskKey(b.currentConfig().AdminToken))
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Printf("[qqbot] admin 监听失败: %v", err)
 		}
-	}()
+	})
 	return nil
 }
 

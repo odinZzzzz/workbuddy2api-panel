@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -139,7 +140,7 @@ func (u *Upstash) goWrite(fn func()) {
 	default:
 	}
 	u.submitMu.Unlock()
-	go func() {
+	safego.Go("redisstore warmup", func() {
 		defer u.wg.Done()
 		// 只阻塞抢写槽，不检查 done：此处若select done，已阻塞排队的写会在
 		// close(done) 唤醒时全部走丢弃分支（selrand5 实测 100%），「Close 前
@@ -150,7 +151,7 @@ func (u *Upstash) goWrite(fn func()) {
 		u.sem <- struct{}{}
 		defer func() { <-u.sem }()
 		fn()
-	}()
+	})
 }
 
 // closeOnceGuard 防零值 Upstash（未经 New 构造）在 goWrite/Close 上 nil-map 式崩溃：
@@ -174,7 +175,7 @@ func (u *Upstash) Close() error {
 	u.closeOnce.Do(func() { close(u.done) })
 	u.submitMu.Unlock()
 	done := make(chan struct{})
-	go func() { u.wg.Wait(); close(done) }()
+	safego.Go("redisstore async", func() { u.wg.Wait(); close(done) })
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 )
 
 // entry 单条会话绑定。
@@ -84,7 +85,7 @@ func (r *Router) StartGC() {
 	r.stop = stop
 	r.mu.Unlock()
 
-	go func() {
+	safego.Go("session janitor", func() {
 		t := time.NewTicker(r.cfg.GCInterval)
 		defer t.Stop()
 		for {
@@ -95,7 +96,7 @@ func (r *Router) StartGC() {
 				r.gcOnce(time.Now())
 			}
 		}
-	}()
+	})
 }
 
 // StopGC 停止后台 GC（幂等）。

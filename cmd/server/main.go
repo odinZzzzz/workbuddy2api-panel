@@ -25,6 +25,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/redisstore"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/server"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
@@ -386,7 +387,7 @@ func main() {
 	// 若直接 return，进程会在收尾协程打印"在途请求已全部结束"之前就退出——日志里
 	// 只剩"停止接收新请求"一行，看起来像收尾没生效（线上实测）。
 	shutdownDone := make(chan struct{})
-	go func() {
+	safego.Go("server main", func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
 		p.Flush() // 信号触发：先落盘再做优雅停机
@@ -409,7 +410,7 @@ func main() {
 		} else {
 			log.Printf("shutdown: 在途请求已全部结束")
 		}
-	}()
+	})
 
 	// TLS：配了证书就直接以 HTTPS 提供服务（最低 TLS 1.2），否则走明文——
 	// 公网部署请务必二选一：本进程 TLS，或前置反向代理终结 TLS。

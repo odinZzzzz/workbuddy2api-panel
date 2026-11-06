@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -63,7 +64,9 @@ func (p *Panel) tasksScanAll(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		wg.Add(1)
+		defer safego.Recover("panel taskcenter task")
 		go func(i int, uid string) {
+			defer safego.Recover("taskcenter async")
 			defer wg.Done()
 			a := p.cfg.Pool.AuthByUID(uid)
 			if a == nil {
@@ -213,7 +216,9 @@ func (p *Panel) startGrowthQueue(concurrency int, growth bool) (started bool, to
 			continue
 		}
 		wg.Add(1)
+		defer safego.Recover("panel taskcenter acct")
 		go func(a *auth.Auth) {
+			defer safego.Recover("taskcenter async")
 			defer wg.Done()
 			one := queueAccount{a: a}
 			// D4 门控：global 账号无 CN 成长任务体系，不发起任何上游调用。
@@ -313,7 +318,9 @@ func (p *Panel) runQueueItems(accts []queueAccount, items []queueItem, concurren
 	var wg sync.WaitGroup
 	for _, one := range accts {
 		wg.Add(1)
+		defer safego.Recover("panel taskcenter queue")
 		go func(one queueAccount) {
+			defer safego.Recover("taskcenter async")
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
@@ -500,6 +507,8 @@ func (p *Panel) schoolVouchers(w http.ResponseWriter, r *http.Request) {
 		}
 		wg.Add(1)
 		go func(i int, a *auth.Auth) {
+			defer safego.Recover("taskcenter async")
+			defer safego.Recover("panel taskcenter progress")
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()

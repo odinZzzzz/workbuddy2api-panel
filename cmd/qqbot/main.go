@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/qqbot"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 )
 
 func main() {
@@ -51,7 +52,7 @@ func main() {
 
 	// 记忆定时落盘：Flush 原来只在优雅退出时跑，崩溃就全丢。
 	// 30 秒刷一次，崩溃最多丢 30 秒的观察。
-	go func() {
+	safego.Go("main async", func() {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
@@ -64,9 +65,9 @@ func main() {
 				}
 			}
 		}
-	}()
+	})
 
-	go func() {
+	safego.Go("qqbot main ticker", func() {
 		<-ctx.Done()
 		if err := br.Close(); err != nil {
 			log.Printf("qqbot: flush memory: %v", err)
@@ -74,7 +75,7 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
-	}()
+	})
 
 	log.Printf("qqbot listening on %s (enabled=%v model=%q gateway=%s onebot=%s groups=%d users=%d)",
 		cfg.Listen, cfg.Enabled, cfg.Model, cfg.GatewayBase, cfg.OneBotAPI,

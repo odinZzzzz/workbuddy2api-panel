@@ -3,6 +3,7 @@ package upstream
 
 import (
 	"context"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"io"
 	"sync"
 	"time"
@@ -56,7 +57,7 @@ func monitorBody(rc io.ReadCloser, idle time.Duration, cancel context.CancelFunc
 		stopCh:   make(chan struct{}),
 		cancel:   cancel,
 	}
-	go func() {
+	safego.Go("upstream idle reclaim", func() {
 		t := time.NewTicker(idleTick(idle))
 		defer t.Stop()
 		for {
@@ -70,7 +71,7 @@ func monitorBody(rc io.ReadCloser, idle time.Duration, cancel context.CancelFunc
 				}
 			}
 		}
-	}()
+	})
 	return b
 }
 

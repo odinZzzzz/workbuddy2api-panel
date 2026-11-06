@@ -17,6 +17,7 @@ package usage
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"log"
 	"os"
 	"path/filepath"
@@ -109,7 +110,7 @@ func New(path string) *Recorder {
 
 // Start 启动后台防抖落盘与折叠。Stop 前一直运行。
 func (r *Recorder) Start() {
-	go func() {
+	safego.Go("usage flush", func() {
 		defer close(r.done)
 		t := time.NewTicker(flushInterval)
 		defer t.Stop()
@@ -128,7 +129,7 @@ func (r *Recorder) Start() {
 				r.flush(false)
 			}
 		}
-	}()
+	})
 }
 
 // Stop 停止后台循环并做最后一次落盘。

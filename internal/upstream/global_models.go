@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/auth"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 )
 
 // GlobalModelNames 国际版（global realm）历史静态名单（PLAN §7.2 附录 21 名）。
@@ -180,7 +181,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 	// 桌面端 / IDE / CLI 三路各有独有模型（见 probeGlobalModels 注释），故并发三路取并集。
 	probeV3 := func(ua string) chan probeResult {
 		ch := make(chan probeResult, 1)
-		go func() {
+		safego.Go("global_models async", func() {
 			// chatBase 已按 realm 切 global base。
 			byID, perr := c.fetchV3ConfigModelMap(a, ua)
 			if perr != nil {
@@ -198,7 +199,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 			}
 			sort.Strings(ids) // map 迭代序随机，排序保输出稳定
 			ch <- probeResult{names: ids, infos: outInfos}
-		}()
+		})
 		return ch
 	}
 	// 桌面端 UA（主路）：项目 chat 路径实际使用的 UA，与官方客户端看到的目录同源。
@@ -207,7 +208,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 	v3IDECh := probeV3(codeBuddyIDEUA)
 	v3CLICh := probeV3(codeBuddyCLIUA)
 	enterpriseCh := make(chan probeResult, 1)
-	go func() {
+	safego.Go("upstream global models", func() {
 		// 企业端点家族：/v2 首选 → /console 兜底（既有探活序，零回归）。
 		var lastErr error
 		for _, path := range globalModelsProbePaths {
@@ -220,7 +221,7 @@ func (c *Client) probeGlobalModels(a *auth.Auth) (names []string, infos []ModelI
 			return
 		}
 		enterpriseCh <- probeResult{err: lastErr}
-	}()
+	})
 	v3Desktop := <-v3DesktopCh
 	v3IDE := <-v3IDECh
 	v3CLI := <-v3CLICh

@@ -28,6 +28,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/livecfg"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/reqlog"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/scheduler"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/tokenstore"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
@@ -814,13 +815,13 @@ func (p *Panel) balanceAll(w http.ResponseWriter, r *http.Request) {
 	}
 	start := time.Now()
 	done := make(chan struct{})
-	go func() {
+	safego.Go("panel async", func() {
 		defer close(done)
 		defer p.balanceBusy.Store(false)
 		p.cfg.Scheduler.RunBalanceRefreshNow()
 		p.syncNicknames()
 		log.Printf("panel: 手动全量余额刷新完成（%.1fs）", time.Since(start).Seconds())
-	}()
+	})
 
 	select {
 	case <-done:
@@ -865,7 +866,9 @@ func (p *Panel) syncNicknames() {
 	)
 	for _, j := range jobs {
 		wg.Add(1)
+		defer safego.Recover("panel job")
 		go func(j job) {
+			defer safego.Recover("panel async")
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
@@ -992,6 +995,8 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 	for i, s := range accts {
 		wg.Add(1)
 		go func(i int, s pool.Status) {
+			defer safego.Recover("panel async")
+			defer safego.Recover("panel status probe")
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()

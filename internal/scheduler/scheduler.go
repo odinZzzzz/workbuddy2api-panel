@@ -15,6 +15,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/balancehist"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -403,7 +404,9 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 	var wg sync.WaitGroup
 	for _, k := range kinds {
 		wg.Add(1)
+		defer safego.Recover("scheduler kind")
 		go func(k taskKind) {
+			defer safego.Recover("scheduler async")
 			defer wg.Done()
 			switch k {
 			case taskCheckin:
@@ -650,7 +653,9 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 			continue
 		}
 		wg.Add(1)
+		defer safego.Recover("scheduler task")
 		go func(a *auth.Auth, uid string) {
+			defer safego.Recover("scheduler async")
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
@@ -686,7 +691,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 		return
 	}
 	s.balanceInterval.Store(int64(interval))
-	go func() {
+	safego.Go("scheduler loop", func() {
 		var logged time.Duration
 		for {
 			cur := time.Duration(s.balanceInterval.Load())
@@ -714,7 +719,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 				s.RunBalanceRefreshNow()
 			}
 		}
-	}()
+	})
 }
 
 // SetBalanceInterval 热改余额刷新间隔；<=0 表示暂停循环（面板关闭该开关时）。

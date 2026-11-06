@@ -51,6 +51,7 @@ var echartsJS []byte
 //   - form-action 'none'        页面无表单提交目标（配置页是 JS 提交）
 //   - frame-ancestors 'none'    禁止被任何站点 iframe 嵌套（点击劫持）
 //   - base-uri 'none'          禁止注入 <base> 改写相对路径
+//
 // script-src 放行图表库的 CDN（echarts 1MB，没必要塞进首屏和二进制）：
 // 四个源按大陆可达性排序，app.js 里的 ensureECharts() 会依次尝试，全失败再回落到本服务。
 const cspScriptSrc = "'self' https://cdn.jsdelivr.net https://unpkg.com " +

@@ -287,7 +287,7 @@ func TestPickLRUFallbackSpreadsAcrossOldest(t *testing.T) {
 		now := time.Now()
 		for j, u := range uids {
 			e := p.byUID[u]
-			e.lastUsed = now         // 全部"刚用过"
+			e.lastUsed = now          // 全部"刚用过"
 			e.usedSeq = uint64(j + 1) // a0 最旧 … a4 最新
 		}
 		p.mu.Unlock()
