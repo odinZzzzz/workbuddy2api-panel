@@ -42,6 +42,19 @@ func (p *Pool) PickExcludingForRealm(tried map[string]bool, reqModel, realm stri
 // pick 在 healthy 候选集中按权重加权随机选出账号，并记录 lastUsed（防并发撞号）。
 // reqModel 非空时把健康口径换成 healthyForModel（6004 模型豁免生效）。
 // realm 非空时候选过滤叠加 Realm()==realm 谓词（分池选号域）。
+// weighted 候选的预计算权重（每候选只算一次）。
+//
+// 为什么要有这个结构：顶 5 截断要排序，若在 sort 比较器里现算 weightOf 会翻成
+// O(n log n) 次冗余浮点计算；更重要的是**抽签必须复用同一份 w**——否则排序用
+// 全集 maxCredits 基准、抽签在 top5 子集里按子集 maxCredits 重算，两阶段权重
+// 不可比（上游 v1.16.0 修的正是这个）。
+type weighted struct {
+	e      *entry
+	w      float64
+	tier   int
+	cost1k float64
+}
+
 func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -143,12 +156,6 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// 权重只算一次：顶 5 截断要排序，若在 sort 比较器里现算 weightOf 会翻成 O(n log n) 次
 	// 冗余浮点计算（46 账号约 500 次）。先做 O(n) 预计算，再按 (权重, uid) 排序。
 	// costTier/modelCostOf 同样每候选只算一次（存入 tier/cost1k），比较器只读缓存字段。
-	type weighted struct {
-		e      *entry
-		w      float64
-		tier   int
-		cost1k float64
-	}
 	ws := make([]weighted, 0, len(cands))
 	for _, e := range cands {
 		ti, ci := costTier(e)
@@ -190,17 +197,29 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	// 截断会让 uid 靠后的账号永远进不了 top5（等权重账号被字典序饿死、LRU 兜底
 	// 又只在 top5 内转——惊群集中单号的根因）。洗牌用独立的 time-seeded 源，
 	// 只在截断边界制造等权重随机次序，不影响加权抽签本身的确定性。
+	// 等权重洗牌：按 (到期日, 单价, 权重) 识别**并列段**，只洗并列段。
+	//
+	// 旧实现只比较 ws[0]：ws[0] 唯一最大时整体不洗牌，并列者按 uid 字典序被截断；
+	// 而全量洗牌又会把不同到期/不同单价的候选混进来（打乱到期优先与成本分层）。
+	// 洗牌仍用独立 time-seeded 源，不消耗 p.randInt64N，保持加权抽签的确定性。
 	if len(ws) > 5 {
-		eq := false
-		for i := 1; i < len(ws); i++ {
-			if ws[i].w == ws[0].w {
-				eq = true
+		shuf := rand.New(rand.NewPCG(uint64(now.UnixNano()), uint64(len(ws))))
+		for i := 0; i < len(ws); {
+			j := i + 1
+			expI, _ := expiryDayOf(ws[i].e, now)
+			for j < len(ws) {
+				expJ, _ := expiryDayOf(ws[j].e, now)
+				if expJ.Equal(expI) && ws[j].cost1k == ws[i].cost1k && ws[j].w == ws[i].w {
+					j++
+					continue
+				}
 				break
 			}
-		}
-		if eq {
-			shuf := rand.New(rand.NewPCG(uint64(now.UnixNano()), uint64(len(ws))))
-			shuf.Shuffle(len(ws), func(i, j int) { ws[i], ws[j] = ws[j], ws[i] })
+			if j-i > 1 {
+				seg := j - i
+				shuf.Shuffle(seg, func(a, b int) { ws[i+a], ws[i+b] = ws[i+b], ws[i+a] })
+			}
+			i = j
 		}
 	}
 	sort.SliceStable(ws, func(i, j int) bool {
@@ -214,40 +233,41 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		}
 		return ws[i].e.a.UID < ws[j].e.a.UID // 稳定兜底（洗牌后此项几乎不触发）
 	})
-	cands = cands[:0]
-	for _, c := range ws {
-		cands = append(cands, c.e)
-	}
 	// candsAll 保留截断前的全候选（权重降序），供 LRU 兜底在全量范围选最旧者，
 	// 避免 top5 字典序截断把等权重靠后账号饿死（惊群根因之一）。
-	candsAll := cands
-	if len(cands) > 5 {
-		cands = cands[:5]
+	wsAll := ws
+	wsTop := ws
+	if len(wsTop) > 5 {
+		wsTop = wsTop[:5]
 	}
 	var e *entry
 	// 防并发撞号：在持锁内基于「上次选中时刻」过滤，但同一批并发 goroutine 会串行进入
 	// 本函数（写锁），每个进入者都把 lastUsed 置为 now —— 于是同一瞬间的第 2..N 个
 	// 进入者看到前一个账号 lastUsed==now（距今 0 < minPickGap），被自然挤向其他账号。
 	// 关键：lastUsed 在锁内赋值，使时间窗口判定在并发下可重入。
-	eligible := make([]*entry, 0, len(cands))
-	for _, c := range cands {
-		if now.Sub(c.lastUsed) >= minPickGap {
+	eligible := make([]weighted, 0, len(wsTop))
+	for _, c := range wsTop {
+		if now.Sub(c.e.lastUsed) >= minPickGap {
 			eligible = append(eligible, c)
 		}
 	}
-	if len(eligible) == 0 {
-		// top5 全部刚被用过：LRU 兜底，在**全候选 candsAll**（非仅 top5）里选最旧者。
-		// 用 usedSeq 单调序号而非 lastUsed 墙钟比较：Windows 等平台 time.Now() 精度
-		// ~0.5ms，快速连续选号时所有 lastUsed 完全相等，Before 全 false 会恒选
-		// candsAll[0] 导致集中。usedSeq 严格全序，与时间精度无关。
-		e = candsAll[0]
-		for _, c := range candsAll[1:] {
-			if c.usedSeq < e.usedSeq {
-				e = c
-			}
-		}
+	if len(eligible) > 0 {
+		// 主路径：直接用**预计算权重**抽签（w 来自全集 maxCredits 口径）。
+		// 旧实现把候选转成 []*entry 再让 pickWeighted 内部按子集重算 maxCredits 与权重，
+		// 于是"排序用全集基准、抽签用子集基准"，两个阶段权重不可比（上游修复的正是这个）。
+		e = p.pickWeightedScored(eligible)
 	} else {
-		e = p.pickWeighted(eligible) // eligible 保序 = top5 降序子集
+		// top5 全部刚被用过：在**全候选**里取 usedSeq 最旧的 K 个，再在它们中间加权抽签。
+		// 旧实现直接取最旧的一个——高并发下（>5 并发/100ms）这条路径会成为主路径，
+		// 权重与到期偏好全部失效，退化成严格轮转。
+		k := 5
+		if k > len(wsAll) {
+			k = len(wsAll)
+		}
+		all := make([]weighted, len(wsAll))
+		copy(all, wsAll)
+		sort.SliceStable(all, func(i, j int) bool { return all[i].e.usedSeq < all[j].e.usedSeq })
+		e = p.pickWeightedScored(all[:k])
 	}
 	if explored {
 		// 探索事件日志（可观测性）：选中号此时才确定，故在选中点打出。
@@ -390,6 +410,46 @@ var minPickGap = 100 * time.Millisecond
 // credits 全 0 时仍按 idleWeight 加权（不退化均匀随机）。
 // 权重为浮点，用 int64 定点（×1e6）抽签可保持确定性随机源注入（randInt64N 语义不变）。
 // 随机源优先用 p.randInt64N（仅供测试注入确定性），nil 时回退 math/rand/v2 全局源。
+// pickWeightedScored 按**预计算权重**抽签。
+//
+// 与 pickWeighted 的差别：不重算 maxCredits、不调 weightOf，直接吃 cands[i].w。
+// 主路径（top5 内）与 LRU 兜底（最旧 K 个）都走这里，保证两阶段同一基准。
+func (p *Pool) pickWeightedScored(cands []weighted) *entry {
+	if len(cands) == 0 {
+		return nil
+	}
+	if len(cands) == 1 {
+		return cands[0].e
+	}
+	const scale = 1_000_000 // 定点放大：int64 累加权重大整数抽签
+	weights := make([]int64, len(cands))
+	var total int64
+	for i := range cands {
+		w := cands[i].w
+		if w < 0 {
+			w = 0
+		}
+		weights[i] = int64(w * scale)
+		total += weights[i]
+	}
+	rnd := rand.Int64N
+	if p.randInt64N != nil {
+		rnd = p.randInt64N
+	}
+	if total <= 0 {
+		return cands[int(rnd(int64(len(cands))))].e
+	}
+	r := rnd(total)
+	var acc int64
+	for i := range cands {
+		acc += weights[i]
+		if r < acc {
+			return cands[i].e
+		}
+	}
+	return cands[len(cands)-1].e
+}
+
 func (p *Pool) pickWeighted(cands []*entry) *entry {
 	now := time.Now()
 	var maxCredits int64

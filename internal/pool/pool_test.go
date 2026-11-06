@@ -267,30 +267,73 @@ func TestPickAntiThunderingHerd(t *testing.T) {
 	}
 }
 
-func TestPickLRUFallbackWhenTopAllRecentlyUsed(t *testing.T) {
-	// top5 全部刚被选中 → LRU 兜底应挑最近最少使用的那个（= 最早 lastUsed）。
-	old := minPickGap
-	minPickGap = time.Hour // 超大窗口：任何 lastUsed 都在窗口内
-	defer func() { minPickGap = old }()
+// LRU 兜底：top5 全部刚被用过时，在「usedSeq 最旧的 K 个」里**加权抽签**，
+// 而不是固定取最旧那一个——旧实现直接取最旧，高并发下（>5 并发/100ms）这条
+// 路径是主路径，权重与到期偏好全部失效，退化成严格轮转。
+func TestPickLRUFallbackSpreadsAcrossOldest(t *testing.T) {
+	oldGap := minPickGap
+	minPickGap = time.Hour // 超大窗口：任何 lastUsed 都在窗口内，必走 LRU 兜底
+	defer func() { minPickGap = oldGap }()
 
 	p := New("")
-	for i := 0; i < 5; i++ {
+	uids := []string{"a0", "a1", "a2", "a3", "a4"}
+	for _, u := range uids {
+		p.Add(&auth.Auth{UID: u})
+	}
+
+	seen := map[string]int{}
+	for i := 0; i < 120; i++ {
+		p.mu.Lock()
+		now := time.Now()
+		for j, u := range uids {
+			e := p.byUID[u]
+			e.lastUsed = now         // 全部"刚用过"
+			e.usedSeq = uint64(j + 1) // a0 最旧 … a4 最新
+		}
+		p.mu.Unlock()
+		if got := p.Pick(); got != nil {
+			seen[got.UID]++
+		}
+	}
+	if len(seen) < 3 {
+		t.Errorf("LRU 兜底应在最旧 K 个里加权抽签（不该固定一个），实际只命中 %d 个: %v", len(seen), seen)
+	}
+}
+
+// LRU 兜底的范围必须是「最旧 K=5 个」：更久没用过的账号优先，
+// 最新用过的两个不该被选中。
+func TestPickLRUFallbackRestrictedToOldestK(t *testing.T) {
+	oldGap := minPickGap
+	minPickGap = time.Hour
+	defer func() { minPickGap = oldGap }()
+
+	p := New("")
+	const n = 7
+	for i := 0; i < n; i++ {
 		p.Add(&auth.Auth{UID: fmt.Sprintf("a%d", i)})
 	}
-	// 直接构造 lastUsed：不经过 Pick（避免 Pick 改写 lastUsed）。
-	order := []string{"a4", "a3", "a2", "a1", "a0"}
-	p.mu.Lock()
-	for i, uid := range order {
-		p.byUID[uid].lastUsed = time.Now().Add(-time.Duration(len(order)-i) * time.Second) // a4 最旧
-	}
-	p.mu.Unlock()
 
-	got := p.Pick()
-	if got == nil {
-		t.Fatal("pick returned nil")
+	hit := map[string]int{}
+	for i := 0; i < 200; i++ {
+		p.mu.Lock()
+		now := time.Now()
+		for j := 0; j < n; j++ {
+			e := p.byUID[fmt.Sprintf("a%d", j)]
+			e.lastUsed = now
+			e.usedSeq = uint64(j + 1) // a0 最旧 … a6 最新
+		}
+		p.mu.Unlock()
+		if got := p.Pick(); got != nil {
+			hit[got.UID]++
+		}
 	}
-	if got.UID != "a4" {
-		t.Errorf("LRU fallback picked %s want a4 (oldest lastUsed)", got.UID)
+	for _, u := range []string{"a5", "a6"} {
+		if hit[u] > 0 {
+			t.Errorf("LRU 兜底只取最旧 K=5 个，不该选到 %s（命中 %d 次）", u, hit[u])
+		}
+	}
+	if len(hit) < 3 {
+		t.Errorf("应在最旧 5 个里抽签，实际只命中 %d 个: %v", len(hit), hit)
 	}
 }
 
