@@ -158,7 +158,7 @@ type Config struct {
 	MemoryScope string `json:"memory_scope"`
 	// MemoryFile 跨会话的用户记忆文件（昵称/见面次数/最近原话），空 = 不落盘。
 	MemoryFile string `json:"memory_file"`
-	// MemoryNotesPerUser 每用户保留几句原话（默认 5）。
+	// MemoryNotesPerUser 每用户保留几句原话（0 = 保留全部；Describe 仍只注入最近几条）。
 	MemoryNotesPerUser int `json:"memory_notes_per_user"`
 
 	// MaxHistoryPairs 每个会话保留多少轮上下文（0 = 无记忆）。
@@ -184,7 +184,7 @@ func Default() Config {
 		RequireAtInGroup:   true,
 		MemoryScope:        "per_user",
 		MemoryFile:         "data/users.json",
-		MemoryNotesPerUser: 5,
+		MemoryNotesPerUser: 0,
 		MaxHistoryPairs:    8,
 		SessionTTLMinutes:  30,
 		RatePerMinute:      6,
@@ -318,8 +318,9 @@ func (c *Config) normalize() {
 	if strings.TrimSpace(c.MemoryScope) == "" {
 		c.MemoryScope = "per_user"
 	}
-	if c.MemoryNotesPerUser <= 0 {
-		c.MemoryNotesPerUser = 5
+	// 负值按 0（保留全部）处理；不再回落到 5——用户明确要求默认留全部。
+	if c.MemoryNotesPerUser < 0 {
+		c.MemoryNotesPerUser = 0
 	}
 	if c.MaxHistoryPairs < 0 {
 		c.MaxHistoryPairs = 0

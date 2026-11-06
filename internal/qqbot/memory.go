@@ -59,6 +59,14 @@ type UserMemory struct {
 	ProfileAt time.Time `json:"profile_at,omitempty"`
 }
 
+// 存储与注入的两档上限（刻意分开）：
+//   - notesStoreMax 落盘保留多少句（m.notes == 0 时生效，防 users.json 无限增长）
+//   - notesForPrompt Describe 每轮注入多少句（system 每轮都进，必须小）
+const (
+	notesStoreMax  = 500
+	notesForPrompt = 5
+)
+
 // Memory 记忆库。
 type Memory struct {
 	mu    sync.Mutex
@@ -70,8 +78,10 @@ type Memory struct {
 
 // OpenMemory 打开（或新建）记忆库。path 为空 = 纯内存（测试用）。
 func OpenMemory(path string, notesPerUser int) (*Memory, error) {
-	if notesPerUser <= 0 {
-		notesPerUser = 5
+	// notesPerUser == 0 → 保留全部（内部另有 notesStoreMax 硬上限兜底）；
+	// 负数按 0 处理。此前这里把 0 回落成 5，导致"默认保留全部"的配置永远不生效。
+	if notesPerUser < 0 {
+		notesPerUser = 0
 	}
 	m := &Memory{path: path, notes: notesPerUser, users: map[int64]*UserMemory{}}
 	if path == "" {
@@ -145,11 +155,18 @@ func (m *Memory) Observe(uid int64, nick, text string) {
 		}
 		u.Notes = append(u.Notes, t)
 		u.NoteTimes = append(u.NoteTimes, now)
-		if len(u.Notes) > m.notes {
-			u.Notes = u.Notes[len(u.Notes)-m.notes:]
+		// 存储上限：m.notes == 0 表示"保留全部"，但仍设硬上限防止长期运行把
+		// users.json 撑到几 MB（每句 ≤60 字，500 句约 30KB/人）。
+		// 注意这与「注入上限」是两件事：Describe 另有 notesForPrompt 限制。
+		limit := m.notes
+		if limit <= 0 || limit > notesStoreMax {
+			limit = notesStoreMax
+		}
+		if len(u.Notes) > limit {
+			u.Notes = u.Notes[len(u.Notes)-limit:]
 			// 时间戳跟着一起裁，保持一一对应
-			if len(u.NoteTimes) > m.notes {
-				u.NoteTimes = u.NoteTimes[len(u.NoteTimes)-m.notes:]
+			if len(u.NoteTimes) > limit {
+				u.NoteTimes = u.NoteTimes[len(u.NoteTimes)-limit:]
 			}
 		}
 	}
@@ -188,11 +205,18 @@ func (m *Memory) Describe(uid int64) string {
 	if traits := mergeTraits(u.deriveTraits(), u.Traits); len(traits) > 0 {
 		fmt.Fprintf(&b, "。特点：%s", strings.Join(traits, "、"))
 	}
-	// 原话带时间戳：让模型知道哪句是旧的
+	// 原话带时间戳：让模型知道哪句是旧的。
+	// 只注入最近 notesForPrompt 条——存储可以留全部，但 system 每轮都进，
+	// 165 句原话全塞进去既贵又把语气带跑。
 	if len(u.Notes) > 0 {
+		start := 0
+		if len(u.Notes) > notesForPrompt {
+			start = len(u.Notes) - notesForPrompt
+		}
 		b.WriteString("。他说过：")
-		parts := make([]string, 0, len(u.Notes))
-		for i, n := range u.Notes {
+		parts := make([]string, 0, len(u.Notes)-start)
+		for i := start; i < len(u.Notes); i++ {
+			n := u.Notes[i]
 			if i < len(u.NoteTimes) && !u.NoteTimes[i].IsZero() {
 				parts = append(parts, fmt.Sprintf("「%s」(%s)", n, relTime(u.NoteTimes[i], now)))
 			} else {
