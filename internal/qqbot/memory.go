@@ -41,6 +41,10 @@ type UserMemory struct {
 	NoteTimes []time.Time `json:"note_times,omitempty"`
 	// HourHist 各小时（0-23）的发言次数，用来推断作息（夜猫子/早起型）。
 	HourHist [24]int32 `json:"hour_hist,omitempty"`
+	// TopicHits 话题关键词的累计命中次数（长期统计，不受 Notes 环形缓冲裁剪影响）。
+	// 为什么单独存：Notes 只留最近几句，靠它统计"这人常聊什么"会被新消息冲掉——
+	// 实测造了 2 条"改枪"再灌 50 条闲聊，话题就丢了。所以命中即累加，永不回退。
+	TopicHits map[string]int `json:"topic_hits,omitempty"`
 	// Traits 从对话里归纳出的特征标签（如「夜猫子」「爱问配置」），由 remember_note 写入。
 	Traits []string `json:"traits,omitempty"`
 
@@ -123,6 +127,17 @@ func (m *Memory) Observe(uid int64, nick, text string) {
 	if now.Hour() >= 0 && now.Hour() < 24 {
 		u.HourHist[now.Hour()]++
 	}
+	// 话题命中累计（长期口径，与 Notes 的短期缓冲互补）
+	if t := strings.TrimSpace(text); t != "" {
+		for _, h := range topicHints {
+			if strings.Contains(t, h.kw) {
+				if u.TopicHits == nil {
+					u.TopicHits = make(map[string]int, len(topicHints))
+				}
+				u.TopicHits[h.kw]++
+			}
+		}
+	}
 	if t := strings.TrimSpace(text); t != "" {
 		// 单条截断：记忆是给人设用的提示，不是聊天归档
 		if r := []rune(t); len(r) > 60 {
@@ -169,8 +184,9 @@ func (m *Memory) Describe(uid int64) string {
 	if pat := u.ActivePattern(); pat != "" {
 		fmt.Fprintf(&b, "，%s", pat)
 	}
-	if len(u.Traits) > 0 {
-		fmt.Fprintf(&b, "。特点：%s", strings.Join(u.Traits, "、"))
+	// 特点 = 自动归纳（话量/话题）+ 模型手记，去重后输出
+	if traits := mergeTraits(u.deriveTraits(), u.Traits); len(traits) > 0 {
+		fmt.Fprintf(&b, "。特点：%s", strings.Join(traits, "、"))
 	}
 	// 原话带时间戳：让模型知道哪句是旧的
 	if len(u.Notes) > 0 {
@@ -452,6 +468,67 @@ func (u *UserMemory) ActivePattern() string {
 	default:
 		return fmt.Sprintf("常在 %d 点出没", peak)
 	}
+}
+
+// topicHints 话题关键词 → 特点标签：从原话里自动归纳兴趣，不依赖模型主动记。
+// 阈值取 2 次——一次可能只是随口，两次以上才算"这人常聊这个"。
+var topicHints = []struct{ kw, trait string }{
+	{"改枪", "研究改枪"},
+	{"配装", "研究配装"},
+	{"任务", "常聊赛季任务"},
+	{"密码", "常问每日密码"},
+	{"排位", "打排位"},
+	{"干员", "研究干员"},
+	{"点位", "记点位"},
+	{"撤离", "研究撤离路线"},
+	{"价格", "盯行情"},
+	{"钥匙", "关心钥匙房"},
+}
+
+// deriveTraits 从已有数据**自动归纳**特点（不写盘、每次现算）。
+//
+// 为什么需要：Traits 原本只有模型主动调 remember_trait 才会写，实测 8 个用户里
+// 只有 1 个有——模型很少主动记。但"话多话少""常聊什么"是**能从数据直接推导**的
+// 事实，不该指望模型。作息类（夜猫子/早起）仍由 ActivePattern 单独输出，
+// 这里只补它不覆盖的维度，避免 Describe 里重复。
+func (u *UserMemory) deriveTraits() []string {
+	var out []string
+	// 1) 话量档位：常客/话痨/新面孔
+	switch {
+	case u.Count >= 200:
+		out = append(out, "话痨")
+	case u.Count >= 50:
+		out = append(out, "常客")
+	case u.Count > 0 && u.Count <= 2:
+		out = append(out, "新面孔")
+	}
+	// 2) 话题偏好：累计命中 ≥2 次（长期口径，不受 Notes 裁剪影响）
+	for _, h := range topicHints {
+		if u.TopicHits[h.kw] >= 2 {
+			out = append(out, h.trait)
+		}
+	}
+	return out
+}
+
+// mergeTraits 合并自动归纳与手记特点：自动在前、手记在后，去重，总量限 6。
+func mergeTraits(auto, manual []string) []string {
+	seen := make(map[string]bool, len(auto)+len(manual))
+	out := make([]string, 0, len(auto)+len(manual))
+	for _, list := range [][]string{auto, manual} {
+		for _, t := range list {
+			t = strings.TrimSpace(t)
+			if t == "" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	if len(out) > 6 {
+		out = out[:6]
+	}
+	return out
 }
 
 // AddTrait 给某人加一个特征标签（去重、限量 6 个、单个 ≤12 字）。
