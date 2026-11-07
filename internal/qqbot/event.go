@@ -12,18 +12,21 @@ import (
 // 只解析需要的字段：OneBot 事件体很大（含 sender/群名片/头像等），全量结构体既
 // 冗长又容易随上游版本漂移。用 json.RawMessage 接 message，再按需解析。
 type Event struct {
-	PostType    string          `json:"post_type"`
-	MessageType string          `json:"message_type"`
-	SubType     string          `json:"sub_type"`
-	SelfID      int64           `json:"self_id"`
-	GroupID     int64           `json:"group_id"`
-	UserID      int64           `json:"user_id"`
-	MessageID   int64           `json:"message_id"`
-	NoticeType  string          `json:"notice_type"`
-	TargetID    int64           `json:"target_id"`
-	RawMessage  string          `json:"raw_message"`
-	Message     json.RawMessage `json:"message"`
-	Sender      struct {
+	PostType    string `json:"post_type"`
+	MessageType string `json:"message_type"`
+	SubType     string `json:"sub_type"`
+	SelfID      int64  `json:"self_id"`
+	GroupID     int64  `json:"group_id"`
+	UserID      int64  `json:"user_id"`
+	MessageID   int64  `json:"message_id"`
+	// Time 事件时间（Unix 秒，OneBot 标准字段）。归档用它做时间戳，
+	// 零值（老版本/异常事件）时归档侧回落 time.Now()。
+	Time       int64           `json:"time"`
+	NoticeType string          `json:"notice_type"`
+	TargetID   int64           `json:"target_id"`
+	RawMessage string          `json:"raw_message"`
+	Message    json.RawMessage `json:"message"`
+	Sender     struct {
 		Nickname string `json:"nickname"`
 		Card     string `json:"card"`
 	} `json:"sender"`

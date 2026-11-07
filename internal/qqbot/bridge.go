@@ -145,8 +145,13 @@ func (b *Bridge) SetConfigPath(p string) {
 	b.mu.Unlock()
 }
 
-// Close 落盘记忆（优雅退出时调用）。
+// Close 落盘记忆与归档队列（优雅退出时调用）。
 func (b *Bridge) Close() error {
+	// 先停归档 worker：它会 flush 队列里剩余的实时归档。
+	// 放在记忆之前是因为归档队列可能还有几百条没落盘，而记忆本来就只差几十毫秒。
+	if b.archive != nil {
+		b.archive.Close()
+	}
 	if b.mem == nil {
 		return nil
 	}
@@ -208,6 +213,11 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 	// 只处理消息事件；心跳/通知/请求一律忽略。
 	if ev.PostType != "message" {
 		return
+	}
+	// 实时归档：消息一进就投递到归档队列（**非阻塞**——队列满会丢，定时 Sync 兜底）。
+	// 放在闸门/限速之前：被忽略的消息也是历史的一部分，查历史时不该缺。
+	if b.archive != nil {
+		b.archive.ObserveEvent(&ev)
 	}
 	text, atBot := ParseText(ev.Message, ev.RawMessage, ev.SelfID)
 	atTargets := ParseAtTargets(ev.Message, ev.RawMessage)

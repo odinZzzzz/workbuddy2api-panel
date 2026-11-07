@@ -24,7 +24,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 )
 
 // ArchiveRecord 一条归档消息（只留检索需要的字段，不存原始 OneBot 段）。
@@ -62,7 +65,22 @@ type Archive struct {
 	lastSync time.Time
 	lastErr  string
 	added    int // 累计归档条数（观测用）
+
+	// ch 实时归档的投递队列（非阻塞）。设计取舍：
+	//   - /onebot 收到消息**不能**等磁盘写完再回 200，否则归档慢会拖慢回复；
+	//   - 每条消息起一个 goroutine 又太碎（刷屏时成百上千个）；
+	//   - 所以用带缓冲 channel + 单 worker 批量落盘：投递 O(1) 非阻塞，落盘批量。
+	// 缓冲满时**丢弃**并计数——归档是可容忍少量丢失的旁路，定时 Sync 会兜底补。
+	ch      chan ArchiveRecord
+	dropped atomic.Int64
+	closed  atomic.Bool
 }
+
+// archiveQueueSize 实时归档队列容量（约等于几百条消息的突发）。
+const archiveQueueSize = 2048
+
+// archiveBatch 攒够多少条就落一次盘。
+const archiveBatch = 64
 
 // OpenArchive 打开（或新建）归档库。path 为空 = 纯内存（测试用）。
 func OpenArchive(path, api, token string, groups []int64) (*Archive, error) {
@@ -73,6 +91,7 @@ func OpenArchive(path, api, token string, groups []int64) (*Archive, error) {
 		groups: groups,
 		seen:   make(map[int64]struct{}),
 		client: &http.Client{Timeout: 30 * time.Second},
+		ch:     make(chan ArchiveRecord, archiveQueueSize),
 	}
 	if path == "" {
 		return a, nil
@@ -153,6 +172,78 @@ func (a *Archive) Stats() map[string]any {
 		"last_sync": a.lastSync.Format(time.RFC3339),
 		"last_err":  a.lastErr,
 	}
+}
+
+// ObserveEvent 实时归档一条消息（事件驱动主路径）。
+//
+// 与定时 Sync 的关系：**主路径是这里**——消息一进 /onebot 就落库，零延迟、零重复拉取。
+// 定时 Sync 退化为兜底，只补 bot 重启/断线期间漏掉的那段。
+func (a *Archive) ObserveEvent(ev *Event) {
+	if ev == nil || ev.MessageID == 0 || a.closed.Load() {
+		return
+	}
+	ts := ev.Time
+	if ts <= 0 {
+		ts = time.Now().Unix() // 上游没给 time（异常事件）时用本地时间，别丢这条
+	}
+	nick := ev.Sender.Card
+	if nick == "" {
+		nick = ev.Sender.Nickname
+	}
+	rec := ArchiveRecord{
+		MessageID: ev.MessageID,
+		Time:      ts,
+		GroupID:   ev.GroupID,
+		UserID:    ev.UserID,
+		Nick:      nick,
+		Text:      strings.TrimSpace(ev.RawMessage),
+	}
+	// 非阻塞投递：队列满就丢（并计数），绝不阻塞消息处理。
+	select {
+	case a.ch <- rec:
+	default:
+		a.dropped.Add(1)
+	}
+}
+
+// consume 单 worker：批量消费实时队列并落盘（由 Start 启动）。
+func (a *Archive) consume() {
+	batch := make([]ArchiveRecord, 0, archiveBatch)
+	t := time.NewTicker(500 * time.Millisecond)
+	defer t.Stop()
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		a.appendRecords(batch)
+		batch = batch[:0]
+	}
+	for {
+		select {
+		case rec, ok := <-a.ch:
+			if !ok {
+				flush()
+				return
+			}
+			batch = append(batch, rec)
+			if len(batch) >= archiveBatch {
+				flush()
+			}
+		case <-t.C:
+			flush() // 低频时也别让消息在内存里躺太久（崩溃会丢）
+		}
+	}
+}
+
+// Dropped 因队列满被丢弃的条数（观测用；非零说明突发太猛或落盘太慢）。
+func (a *Archive) Dropped() int64 { return a.dropped.Load() }
+
+// Close 停止实时队列并落盘剩余（优雅退出用）。
+func (a *Archive) Close() {
+	if a.closed.Swap(true) {
+		return
+	}
+	close(a.ch)
 }
 
 // Sync 拉一次历史并追加。返回本次新增条数。
@@ -297,9 +388,14 @@ func (a *Archive) appendRecords(recs []ArchiveRecord) int {
 			log.Printf("[archive] 落盘失败（内存索引已更新）: %v", err)
 		}
 	}
-	// 保持整体有序（新批次通常比已有记录更新，append 后再排一次代价很小）
+	// 保持整体有序。实时归档时新记录通常比已有都新（直接 append 就有序），
+	// 只有兜底 Sync 一次灌入历史批次才需要重排——避免每条消息都 O(n log n)。
 	a.mu.Lock()
-	sort.Slice(a.records, func(i, j int) bool { return a.records[i].Time < a.records[j].Time })
+	n := len(a.records)
+	needSort := n > len(fresh) && a.records[n-len(fresh)-1].Time > a.records[n-len(fresh)].Time
+	if needSort {
+		sort.Slice(a.records, func(i, j int) bool { return a.records[i].Time < a.records[j].Time })
+	}
 	a.mu.Unlock()
 	return len(fresh)
 }
@@ -366,6 +462,8 @@ func (a *Archive) Start(interval time.Duration) {
 	if interval <= 0 || a.api == "" {
 		return
 	}
+	// 实时归档 worker：与定时兜底并行跑。
+	safego.Go("archive consume", a.consume)
 	// 启动即跑一次：首跑把 NapCat 缓存窗口（约 1169 条）全捞进来当基线。
 	if n, err := a.Sync(); err != nil {
 		log.Printf("[archive] 首次归档失败: %v", err)

@@ -166,7 +166,8 @@ type Config struct {
 	ArchiveEnabled bool `json:"archive_enabled"`
 	// ArchivePath 归档文件路径（JSONL，只追加）。空 = data/archive.jsonl。
 	ArchivePath string `json:"archive_path"`
-	// ArchiveIntervalSeconds 归档间隔（秒，默认 300）。
+	// ArchiveIntervalSeconds 兜底拉取间隔（秒，默认 1800）。实时归档走事件驱动，
+	// 这里只补 bot 重启/断线期间漏掉的那段，不需要频繁。
 	ArchiveIntervalSeconds int `json:"archive_interval_seconds"`
 	// ArchiveGroups 要归档的群号；空 = 用 AllowedGroups（bot 本来就在这些群里）。
 	ArchiveGroups []int64 `json:"archive_groups"`
@@ -196,7 +197,7 @@ func Default() Config {
 		MemoryFile:             "data/users.json",
 		MemoryNotesPerUser:     0,
 		ArchiveEnabled:         true,
-		ArchiveIntervalSeconds: 300,
+		ArchiveIntervalSeconds: 1800,
 		MaxHistoryPairs:        8,
 		SessionTTLMinutes:      30,
 		RatePerMinute:          6,
@@ -335,7 +336,7 @@ func (c *Config) normalize() {
 		c.MemoryNotesPerUser = 0
 	}
 	if c.ArchiveIntervalSeconds <= 0 {
-		c.ArchiveIntervalSeconds = 300
+		c.ArchiveIntervalSeconds = 1800
 	}
 	if strings.TrimSpace(c.ArchivePath) == "" {
 		c.ArchivePath = "data/archive.jsonl"
