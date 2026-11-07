@@ -132,7 +132,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return fmt.Sprintf("已画出柱状图（%d 条数据）并发到当前会话", len(in.Items)), nil
 		})
 
-	add("official_news", "查官网最新内容（标题+日期+链接）。公告列表接口取不到，问到就只给链接，别编。",
+	add("official_news", "查官网最新内容（标题+日期+链接）。公告只给链接。",
 		obj(map[string]any{}),
 		func(tc toolContext, args json.RawMessage) (string, error) {
 			ttl := time.Duration(tc.b.cfg().KkrbCacheMinutes) * time.Minute
@@ -169,7 +169,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return "知识库里没有这把枪的码。可用 gunsmith_card_list 看收录了哪些枪。", nil
 		})
 
-	add("gunsmith_card_list", "列出知识库里有哪些枪的改枪码。返回「- 枪名：N 套」，原样输出别重排。",
+	add("gunsmith_card_list", "列出知识库收录的枪。原样输出「- 枪名：N 套」。",
 		obj(map[string]any{}),
 		func(tc toolContext, args json.RawMessage) (string, error) {
 			text, ok := tc.b.gunsmithCard("")
@@ -396,7 +396,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return sb.String(), nil
 		})
 
-	add("get_sticker_template", "取某个模板的**画法规格**（画布/部件结构/配色阶/线宽/形状数），不是源码。"+
+	add("get_sticker_template", "取模板画法规格（画布/部件/配色/线宽）。"+
 		"拿到后按这个规格自己重画——不要照抄模板。",
 		obj(map[string]any{
 			"name": map[string]any{"type": "string", "description": "模板名，如 wave / starry / scream / pearl"},
@@ -416,7 +416,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return stickerStyleGuide + "\n【参考模板的画法规格】\n" + DescribeSVG(src), nil
 		})
 
-	add("send_voice", "语音说一句口头禅（御姐音）。text 必须是预录短句，如「跪下。」；没预录会失败。",
+	add("send_voice", "发语音（预录短句），没预录会失败。",
 		obj(map[string]any{
 			"text": map[string]any{"type": "string", "description": "要说的台词（预录库里的短句）"},
 		}, "text"),
@@ -637,7 +637,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return "已戳对方一下", nil
 		})
 
-	add("recall_user", "查你对某人的记忆（次数/原话/印象/好感）。默认查当前说话人，看别人传 uid。",
+	add("recall_user", "查你对某人的记忆。默认当前说话人，看别人传 uid。",
 		obj(map[string]any{
 			"uid": map[string]any{"type": "integer", "description": "要查的 QQ 号；不传=当前说话人"},
 		}),
@@ -652,7 +652,68 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return tc.b.summaryOf(tc.ev, "", nil), nil
 		})
 
-	add("remember_note", "往对这个人的记忆里追加一条笔记（偏好/身份/约定）。以「特点：」开头会记为特征标签。",
+	add("search_history", "查群聊历史（谁何时说过什么），只查当前群。",
+		obj(map[string]any{
+			"keyword": map[string]any{"type": "string", "description": "关键词，不区分大小写"},
+			"uid":     map[string]any{"type": "integer", "description": "只看某人的 QQ 号"},
+			"days":    map[string]any{"type": "integer", "description": "最近几天，默认 7，上限 365"},
+			"limit":   map[string]any{"type": "integer", "description": "最多几条，默认 10，上限 30"},
+		}),
+		func(tc toolContext, args json.RawMessage) (string, error) {
+			if tc.b.archive == nil {
+				return "", fmt.Errorf("历史归档未启用")
+			}
+			var in struct {
+				Keyword string `json:"keyword"`
+				UID     int64  `json:"uid"`
+				Days    int    `json:"days"`
+				Limit   int    `json:"limit"`
+			}
+			_ = json.Unmarshal(args, &in)
+			if in.Days <= 0 {
+				in.Days = 7
+			}
+			if in.Days > 365 {
+				in.Days = 365
+			}
+			if in.Limit <= 0 {
+				in.Limit = 10
+			}
+			if in.Limit > 30 {
+				in.Limit = 30
+			}
+			q := ArchiveQuery{
+				Keyword: in.Keyword,
+				UserID:  in.UID,
+				Limit:   in.Limit,
+				Since:   time.Now().AddDate(0, 0, -in.Days).Unix(),
+			}
+			// 只查当前会话所在的群：跨群翻旧账既没意义又容易把别的群的隐私带进来。
+			if tc.ev.MessageType == "group" {
+				q.GroupID = tc.ev.GroupID
+			}
+			recs := tc.b.archive.Query(q)
+			if len(recs) == 0 {
+				return "没查到相关记录", nil
+			}
+			var b strings.Builder
+			b.WriteString("最近记录（新→旧）：\n")
+			for _, r := range recs {
+				text := strings.TrimSpace(r.Text)
+				// 单条截断：这是给模型看的线索，不是归档全文导出
+				if rr := []rune(text); len(rr) > 60 {
+					text = string(rr[:60]) + "…"
+				}
+				nick := r.Nick
+				if nick == "" {
+					nick = strconvFormat(r.UserID)
+				}
+				fmt.Fprintf(&b, "%s %s：%s\n", time.Unix(r.Time, 0).Format("01-02 15:04"), nick, text)
+			}
+			return b.String(), nil
+		})
+
+	add("remember_note", "记一条关于他的笔记；「特点：」开头记为标签。",
 		obj(map[string]any{
 			"note": map[string]any{"type": "string", "description": "要记住的一句话，≤60 字"},
 		}, "note"),

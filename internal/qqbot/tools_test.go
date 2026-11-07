@@ -130,7 +130,7 @@ var wantTools = []string{
 	"add_gunsmith_code", "chart_events", "chart_market", "chart_password", "daily_password",
 	"draw_chart", "draw_sticker", "get_sticker_template", "gunsmith_card_list", "gunsmith_code",
 	"list_sticker_templates", "market", "official_news", "poke_user", "recall_user",
-	"remember_note", "send_face", "send_pet", "send_sticker", "send_voice",
+	"remember_note", "search_history", "send_face", "send_pet", "send_sticker", "send_voice",
 }
 
 // newToolTestBridge 造一个能跑工具的 Bridge：
@@ -158,6 +158,9 @@ func newToolTestBridgeWith(t *testing.T, tweak func(*Config)) *Bridge {
 	cfg.KBEnabled = true
 	cfg.StickerDir = filepath.Join(dir, "stickers")
 	cfg.MemoryFile = "" // 纯内存
+	// 归档路径必须指到临时目录：Default() 里是 data/archive.jsonl（相对路径），
+	// 不覆盖的话测试会读写工作目录的真实文件，还会在测试之间串数据。
+	cfg.ArchivePath = filepath.Join(dir, "archive.jsonl")
 	cfg.ProfileEnabled = false
 	cfg.ChartFont = testFontPath()
 	_ = os.MkdirAll(cfg.KBDir, 0o755)
