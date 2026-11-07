@@ -161,6 +161,16 @@ type Config struct {
 	// MemoryNotesPerUser 每用户保留几句原话（0 = 保留全部；Describe 仍只注入最近几条）。
 	MemoryNotesPerUser int `json:"memory_notes_per_user"`
 
+	// ArchiveEnabled 聊天记录归档开关：定时拉 OneBot 历史存 JSONL。
+	// NapCat 只留滚动窗口（实测群 1169 条 / 约 8 天），不归档就永久丢。
+	ArchiveEnabled bool `json:"archive_enabled"`
+	// ArchivePath 归档文件路径（JSONL，只追加）。空 = data/archive.jsonl。
+	ArchivePath string `json:"archive_path"`
+	// ArchiveIntervalSeconds 归档间隔（秒，默认 300）。
+	ArchiveIntervalSeconds int `json:"archive_interval_seconds"`
+	// ArchiveGroups 要归档的群号；空 = 用 AllowedGroups（bot 本来就在这些群里）。
+	ArchiveGroups []int64 `json:"archive_groups"`
+
 	// MaxHistoryPairs 每个会话保留多少轮上下文（0 = 无记忆）。
 	MaxHistoryPairs int `json:"max_history_pairs"`
 	// SessionTTLMinutes 会话闲置多久清空（0 = 不过期）。
@@ -176,29 +186,31 @@ type Config struct {
 // Default 返回安全的默认值：白名单空、群里必须 @、无记忆。
 func Default() Config {
 	return Config{
-		Enabled:            false,
-		Listen:             "127.0.0.1:8090",
-		OneBotAPI:          "http://127.0.0.1:8091",
-		GatewayBase:        "http://127.0.0.1:7863/v1",
-		Model:              "cn:deepseek-v4-flash",
-		RequireAtInGroup:   true,
-		MemoryScope:        "per_user",
-		MemoryFile:         "data/users.json",
-		MemoryNotesPerUser: 0,
-		MaxHistoryPairs:    8,
-		SessionTTLMinutes:  30,
-		RatePerMinute:      6,
-		MaxReplyRunes:      1200,
-		TimeoutSeconds:     120,
-		ChartFont:          "/usr/share/fonts/chinese/simhei.ttf",
-		KkrbEnabled:        true,
-		KkrbCacheMinutes:   10,
-		KBEnabled:          true,
-		PersonaAltSeconds:  600,
-		AngerThreshold:     100,
-		AngerMildGain:      25,
-		AngerDecay:         12,
-		MildKeywords:       []string{"蠢", "垃圾", "sb", "笨蛋", "白痴", "没用", "烦人", "菜"},
+		Enabled:                false,
+		Listen:                 "127.0.0.1:8090",
+		OneBotAPI:              "http://127.0.0.1:8091",
+		GatewayBase:            "http://127.0.0.1:7863/v1",
+		Model:                  "cn:deepseek-v4-flash",
+		RequireAtInGroup:       true,
+		MemoryScope:            "per_user",
+		MemoryFile:             "data/users.json",
+		MemoryNotesPerUser:     0,
+		ArchiveEnabled:         true,
+		ArchiveIntervalSeconds: 300,
+		MaxHistoryPairs:        8,
+		SessionTTLMinutes:      30,
+		RatePerMinute:          6,
+		MaxReplyRunes:          1200,
+		TimeoutSeconds:         120,
+		ChartFont:              "/usr/share/fonts/chinese/simhei.ttf",
+		KkrbEnabled:            true,
+		KkrbCacheMinutes:       10,
+		KBEnabled:              true,
+		PersonaAltSeconds:      600,
+		AngerThreshold:         100,
+		AngerMildGain:          25,
+		AngerDecay:             12,
+		MildKeywords:           []string{"蠢", "垃圾", "sb", "笨蛋", "白痴", "没用", "烦人", "菜"},
 		// 只留明确的直接辱骂：蠢/垃圾/sb/笨蛋/白痴 这类容易误伤（"垃圾回收器"、
 		// "这设计真蠢"），一律不算攻击——宁可漏判，也不要动不动切龙王。
 		AttackKeywords: []string{"傻逼", "煞笔", "智障", "弱智", "你妈", "去死", "滚蛋", "狗东西", "人工智障", "蠢货"},
@@ -321,6 +333,12 @@ func (c *Config) normalize() {
 	// 负值按 0（保留全部）处理；不再回落到 5——用户明确要求默认留全部。
 	if c.MemoryNotesPerUser < 0 {
 		c.MemoryNotesPerUser = 0
+	}
+	if c.ArchiveIntervalSeconds <= 0 {
+		c.ArchiveIntervalSeconds = 300
+	}
+	if strings.TrimSpace(c.ArchivePath) == "" {
+		c.ArchivePath = "data/archive.jsonl"
 	}
 	if c.MaxHistoryPairs < 0 {
 		c.MaxHistoryPairs = 0

@@ -36,7 +36,8 @@ type Bridge struct {
 	// 之前只在日志里，出了问题只能翻文件；现在 /admin/api/state 直接能看。
 	chatFailures atomic.Int64
 	sendFailures atomic.Int64
-	mem          *Memory // 按 QQ 号持久化的记忆（人设连续性）
+	mem          *Memory  // 按 QQ 号持久化的记忆（人设连续性）
+	archive      *Archive // 聊天记录归档（NapCat 只留滚动窗口，不归档就永久丢）
 	state        *adminState
 	gate         *Gate
 	botGuard     *BotGuard
@@ -64,6 +65,9 @@ type bucket struct {
 	last   time.Time
 }
 
+// Archive 暴露归档库（nil = 未启用），供 cmd 启动定时归档。
+func (b *Bridge) Archive() *Archive { return b.archive }
+
 // New 构造桥。记忆打开失败不致命：没有记忆也能聊天，只是少了人设连续性。
 func New(cfg Config) *Bridge {
 	cfg.normalize()
@@ -72,12 +76,27 @@ func New(cfg Config) *Bridge {
 		log.Printf("[qqbot] memory disabled: %v", err)
 		mem, _ = OpenMemory("", cfg.MemoryNotesPerUser)
 	}
+	// 归档：打开失败不致命（没有归档也能聊天，只是不再沉淀历史）。
+	var arch *Archive
+	if cfg.ArchiveEnabled {
+		groups := cfg.ArchiveGroups
+		if len(groups) == 0 {
+			groups = cfg.AllowedGroups // 空 = 用 bot 本来就在的群
+		}
+		var aerr error
+		arch, aerr = OpenArchive(cfg.ArchivePath, cfg.OneBotAPI, cfg.OneBotToken, groups)
+		if aerr != nil {
+			log.Printf("[qqbot] archive disabled: %v", aerr)
+			arch = nil
+		}
+	}
 	cp := cfg
 	br := &Bridge{
 		client:   &http.Client{Timeout: time.Duration(cfg.TimeoutSeconds) * time.Second},
 		sessions: map[string]*session{},
 		limits:   map[int64]*bucket{},
 		mem:      mem,
+		archive:  arch,
 		state:    &adminState{startedAt: time.Now()},
 		gate:     NewGate(),
 		botGuard: NewBotGuard(),

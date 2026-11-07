@@ -198,6 +198,8 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/api/qqbot/state", p.withAuth(p.qqbotState))
 	p.mux.HandleFunc("POST /panel/api/qqbot/config", p.withAuth(p.qqbotConfig))
 	p.mux.HandleFunc("POST /panel/api/qqbot/forget", p.withAuth(p.qqbotForget))
+	p.mux.HandleFunc("GET /panel/api/qqbot/archive", p.withAuth(p.qqbotArchive))
+	p.mux.HandleFunc("GET /panel/api/qqbot/archive/stats", p.withAuth(p.qqbotArchiveStats))
 	p.mux.HandleFunc("POST /panel/api/tokens", p.withAuth(p.tokensCreate))
 	p.mux.HandleFunc("POST /panel/api/tokens/{id}/toggle", p.withAuth(p.tokensToggle))
 	p.mux.HandleFunc("POST /panel/api/tokens/{id}/reset", p.withAuth(p.tokensReset))

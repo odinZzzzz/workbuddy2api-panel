@@ -67,6 +67,23 @@ func (p *Panel) qqbotConfig(w http.ResponseWriter, r *http.Request) {
 	p.qqbotProxy(w, r, "/admin/api/config")
 }
 
+// qqbotArchive GET /panel/api/qqbot/archive —— 聊天记录归档查询（透传 query string）。
+//
+// 归档在 bot 侧（NapCat 只留滚动窗口，bot 定时拉取存 JSONL），面板只做代理，
+// 保持"面板不直接读 bot 数据文件"这条边界。
+func (p *Panel) qqbotArchive(w http.ResponseWriter, r *http.Request) {
+	path := "/admin/api/archive"
+	if qs := r.URL.RawQuery; qs != "" {
+		path += "?" + qs
+	}
+	p.qqbotProxy(w, r, path)
+}
+
+// qqbotArchiveStats GET /panel/api/qqbot/archive/stats —— 归档总量/时间范围/按群分布
+func (p *Panel) qqbotArchiveStats(w http.ResponseWriter, r *http.Request) {
+	p.qqbotProxy(w, r, "/admin/api/archive/stats")
+}
+
 // qqbotForget POST /panel/api/qqbot/forget —— 清除某个 QQ 号的记忆
 func (p *Panel) qqbotForget(w http.ResponseWriter, r *http.Request) {
 	p.qqbotProxy(w, r, "/admin/api/memory/forget")

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -90,6 +91,9 @@ func (b *Bridge) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/api/state", b.adminState)
 	mux.HandleFunc("POST /admin/api/config", b.adminSaveConfig)
 	mux.HandleFunc("POST /admin/api/memory/forget", b.adminForget)
+	mux.HandleFunc("GET /admin/api/archive", b.adminArchive)
+	mux.HandleFunc("GET /admin/api/archive/stats", b.adminArchiveStats)
+	mux.HandleFunc("POST /admin/api/archive/sync", b.adminArchiveSync)
 	return b.adminAuth(mux)
 }
 
@@ -340,4 +344,59 @@ func (b *Bridge) StartAdmin() error {
 func (b *Bridge) adminPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write([]byte(adminHTML))
+}
+
+// adminArchive GET /admin/api/archive?q=&user=&group=&since=&until=&limit=
+//
+// 查询归档的聊天记录（从新到旧）。q 为文本包含匹配（不区分大小写）。
+func (b *Bridge) adminArchive(w http.ResponseWriter, r *http.Request) {
+	if b.archive == nil {
+		writeAdminErr(w, http.StatusNotImplemented, "归档未启用（archive_enabled=false）")
+		return
+	}
+	q := r.URL.Query()
+	atoi := func(k string) int64 {
+		v, _ := strconv.ParseInt(strings.TrimSpace(q.Get(k)), 10, 64)
+		return v
+	}
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	recs := b.archive.Query(ArchiveQuery{
+		Keyword: q.Get("q"),
+		UserID:  atoi("user"),
+		GroupID: atoi("group"),
+		Since:   atoi("since"),
+		Until:   atoi("until"),
+		Limit:   limit,
+	})
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"ok": true, "count": len(recs), "messages": recs,
+	})
+}
+
+// adminArchiveStats GET /admin/api/archive/stats —— 归档总量、时间范围、按群分布。
+func (b *Bridge) adminArchiveStats(w http.ResponseWriter, r *http.Request) {
+	if b.archive == nil {
+		writeAdminErr(w, http.StatusNotImplemented, "归档未启用（archive_enabled=false）")
+		return
+	}
+	st := b.archive.Stats()
+	st["ok"] = true
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	_ = json.NewEncoder(w).Encode(st)
+}
+
+// adminArchiveSync POST /admin/api/archive/sync —— 手动触发一次拉取（面板"立即归档"按钮）。
+func (b *Bridge) adminArchiveSync(w http.ResponseWriter, r *http.Request) {
+	if b.archive == nil {
+		writeAdminErr(w, http.StatusNotImplemented, "归档未启用（archive_enabled=false）")
+		return
+	}
+	n, err := b.archive.Sync()
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	if err != nil {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "added": n, "error": err.Error()})
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "added": n})
 }
