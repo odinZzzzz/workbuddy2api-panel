@@ -2,6 +2,7 @@ package qqbot
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -103,4 +104,51 @@ func TestArchiveObserveAfterClose(t *testing.T) {
 	// 关闭后再投：应静默丢弃，不能 panic（send on closed channel）
 	a.ObserveEvent(&Event{MessageID: 1, UserID: 1, RawMessage: "x"})
 	a.Close() // 重复 Close 也应安全
+}
+
+// 私聊查询必须隔离：不能把群聊内容带进私聊（隐私问题，不只是体验）。
+func TestArchiveQueryPrivateOnly(t *testing.T) {
+	a, err := OpenArchive("", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	a.appendRecords([]ArchiveRecord{
+		{MessageID: 1, Time: now, GroupID: 0, UserID: 10, Nick: "甲", Text: "私聊说的话"},
+		{MessageID: 2, Time: now + 1, GroupID: 100, UserID: 10, Nick: "甲", Text: "群里说的话"},
+		{MessageID: 3, Time: now + 2, GroupID: 200, UserID: 11, Nick: "乙", Text: "别的群说的话"},
+	})
+	got := a.Query(ArchiveQuery{PrivateOnly: true, Limit: 10})
+	if len(got) != 1 {
+		t.Fatalf("私聊查询应只命中 1 条，实际 %d: %+v", len(got), got)
+	}
+	if got[0].MessageID != 1 {
+		t.Errorf("应命中私聊那条（id=1），实际 id=%d", got[0].MessageID)
+	}
+	// 不设 PrivateOnly 时仍能查到全部（面板/运维视角）
+	if all := a.Query(ArchiveQuery{Limit: 10}); len(all) != 3 {
+		t.Errorf("不限时应查到 3 条，实际 %d", len(all))
+	}
+}
+
+// search_history 在私聊会话里必须只返回私聊记录。
+func TestTool_search_historyPrivateIsolation(t *testing.T) {
+	b := newToolTestBridge(t)
+	now := time.Now().Unix()
+	b.archive.appendRecords([]ArchiveRecord{
+		{MessageID: 1, Time: now, GroupID: 0, UserID: 10, Nick: "甲", Text: "私聊提到改枪"},
+		{MessageID: 2, Time: now + 1, GroupID: 100, UserID: 10, Nick: "甲", Text: "群里提到改枪"},
+	})
+	// 私聊事件：MessageType=private，GroupID=0
+	ev := &Event{MessageType: "private", UserID: 1, SelfID: 2}
+	out, err := callTool(t, b, ev, "search_history", map[string]any{"keyword": "改枪"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "私聊提到改枪") {
+		t.Errorf("应命中私聊记录，实际：%s", out)
+	}
+	if strings.Contains(out, "群里提到改枪") {
+		t.Errorf("私聊里不该带出群聊内容（隐私），实际：%s", out)
+	}
 }

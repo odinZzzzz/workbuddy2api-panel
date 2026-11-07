@@ -45,9 +45,12 @@ type ArchiveQuery struct {
 	Keyword string // 文本包含（不区分大小写）
 	UserID  int64  // 只看某人
 	GroupID int64  // 只看某群
-	Since   int64  // Unix 秒下限（含）
-	Until   int64  // Unix 秒上限（含）
-	Limit   int    // 最多返回多少条（默认 50，从新到旧）
+	// PrivateOnly 只看私聊记录（GroupID == 0）。私聊里查历史必须置位，
+	// 否则会把所有群聊内容带进私聊——那是隐私泄漏，不只是体验问题。
+	PrivateOnly bool
+	Since       int64 // Unix 秒下限（含）
+	Until       int64 // Unix 秒上限（含）
+	Limit       int   // 最多返回多少条（默认 50，从新到旧）
 }
 
 // Archive 归档库。
@@ -441,6 +444,9 @@ func (a *Archive) Query(q ArchiveQuery) []ArchiveRecord {
 			continue
 		}
 		if q.GroupID != 0 && r.GroupID != q.GroupID {
+			continue
+		}
+		if q.PrivateOnly && r.GroupID != 0 {
 			continue
 		}
 		if q.Since != 0 && r.Time < q.Since {

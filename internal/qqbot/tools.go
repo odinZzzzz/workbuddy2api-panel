@@ -688,9 +688,11 @@ func (b *Bridge) buildTools() *toolRegistry {
 				Limit:   in.Limit,
 				Since:   time.Now().AddDate(0, 0, -in.Days).Unix(),
 			}
-			// 只查当前会话所在的群：跨群翻旧账既没意义又容易把别的群的隐私带进来。
+			// 只查当前会话：群里不跨群翻旧账，私聊里也不能把群聊内容带出来。
 			if tc.ev.MessageType == "group" {
 				q.GroupID = tc.ev.GroupID
+			} else {
+				q.PrivateOnly = true
 			}
 			recs := tc.b.archive.Query(q)
 			if len(recs) == 0 {
