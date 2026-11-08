@@ -67,10 +67,38 @@ type Decision struct {
 	Until  time.Time
 }
 
+// SummonJudge 语义判定回调：给定房间最近消息和当前消息，判断是不是在叫 bot。
+//
+// 由上层注入（bridge 用一次轻量模型调用实现），gate 本身不碰网络。
+// 返回 (true=在叫, false=不是)。调用**不持锁**，可以慢。
+type SummonJudge func(recent []string, text string) bool
+
 // Decide 判定这条消息是否该被处理，并推进状态机。
 //
 // key 是会话键（群/私聊），text 是抽好的纯文本，atBot 表示是否 @ 了机器人。
-func (g *Gate) Decide(cfg Config, key, text string, atBot bool) Decision {
+// judge 可传 nil（纯规则判定，测试/降级用）。
+func (g *Gate) Decide(cfg Config, key, text string, atBot bool, judge SummonJudge) Decision {
+	d, pend := g.decideRules(cfg, key, text, atBot)
+	if pend == nil {
+		return d
+	}
+	// 规则判不了 → 锁外问一轮模型，再回来落状态。
+	// 绝不能持锁调模型：那会把整个房间的消息串行堵在网络上（一次调用 1~3 秒）。
+	summoned := false
+	if judge != nil {
+		summoned = judge(pend.recent, text)
+	}
+	return g.applySummon(cfg, key, summoned, judge == nil)
+}
+
+// pendingSummon 规则说不清、需要模型裁决时的上下文快照。
+type pendingSummon struct {
+	recent []string
+}
+
+// decideRules 纯规则判定（持锁）。
+// 需要一个模型裁决时返回 pending（调用方负责锁外判定后再调 applySummon）。
+func (g *Gate) decideRules(cfg Config, key, text string, atBot bool) (Decision, *pendingSummon) {
 	now := time.Now()
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -121,13 +149,13 @@ func (g *Gate) Decide(cfg Config, key, text string, atBot bool) Decision {
 			st.until = until
 		}
 		st.mode = modeSilent
-		return Decision{Allow: false, Mode: modeSilent.String(), Reason: "calm", Until: st.until}
+		return Decision{Allow: false, Mode: modeSilent.String(), Reason: "calm", Until: st.until}, nil
 	}
 
 	// 1) 静默期：什么都不处理，连激活词也不认（到期自动回 idle）
 	if st.mode == modeSilent {
 		if now.Before(st.until) {
-			return Decision{Allow: false, Mode: modeSilent.String(), Reason: "silent", Until: st.until}
+			return Decision{Allow: false, Mode: modeSilent.String(), Reason: "silent", Until: st.until}, nil
 		}
 		st.mode = modeIdle
 	}
@@ -138,11 +166,11 @@ func (g *Gate) Decide(cfg Config, key, text string, atBot bool) Decision {
 			if hasKeyword(cfg.InterruptKeywords) {
 				st.mode = modeSilent
 				st.until = now.Add(time.Duration(cfg.SilenceSeconds) * time.Second)
-				return Decision{Allow: false, Mode: modeSilent.String(), Reason: "interrupted", Until: st.until}
+				return Decision{Allow: false, Mode: modeSilent.String(), Reason: "interrupted", Until: st.until}, nil
 			}
 			// 说话即续期（滑动窗口）：聊得越热越不容易掉线
 			st.until = now.Add(time.Duration(cfg.ActivationWindowSeconds) * time.Second)
-			return Decision{Allow: true, Mode: modeActive.String(), Reason: "in_window", Until: st.until}
+			return Decision{Allow: true, Mode: modeActive.String(), Reason: "in_window", Until: st.until}, nil
 		}
 		st.mode = modeIdle
 	}
@@ -151,26 +179,60 @@ func (g *Gate) Decide(cfg Config, key, text string, atBot bool) Decision {
 	if hasKeyword(cfg.InterruptKeywords) {
 		st.mode = modeSilent
 		st.until = now.Add(time.Duration(cfg.SilenceSeconds) * time.Second)
-		return Decision{Allow: false, Mode: modeSilent.String(), Reason: "interrupted", Until: st.until}
+		return Decision{Allow: false, Mode: modeSilent.String(), Reason: "interrupted", Until: st.until}, nil
 	}
 
-	// 4) 空闲：被 @ 或命中激活词（且语义上是在叫它）→ 激活
+	// 4) 空闲：被 @ 或命中激活词 → 决定是否激活
 	//
-	// 为什么要看语义：激活词表里有「我去」这种日常感叹词，光靠关键词会把
-	// "我去，这什么鬼" 也当成召唤；反过来 "小八嘎的视频真好看" 也不是在叫它。
-	// 判断用最近几条消息 + 当前句式的组合，见 looksLikeSummon。
-	summon := atBot
-	if !summon && hasKeyword(cfg.ActivationKeywords) {
-		summon = looksLikeSummon(st.recent, text, cfg.ActivationKeywords)
-	}
-	if summon {
+	// 分两层：
+	//   - **@ 机器人**：无条件放行（最明确的召唤，不需要再问模型）。
+	//   - **命中激活词**：先过纯规则（明确召唤「在吗/出来」、明确提及「小八嘎的视频」、
+	//     感叹词「我去」都有定论）；规则说不清的（极短称呼、模糊长句）**交给模型裁决一轮**。
+	//     光靠词表判不准：「小八嘎呢」是叫它，「小八嘎挺能装」是在说它。
+	if atBot {
 		st.mode = modeActive
 		st.hits++
 		st.until = now.Add(time.Duration(cfg.ActivationWindowSeconds) * time.Second)
-		return Decision{Allow: true, Mode: modeActive.String(), Reason: "activated", Until: st.until}
+		return Decision{Allow: true, Mode: modeActive.String(), Reason: "activated_at", Until: st.until}, nil
+	}
+	if hasKeyword(cfg.ActivationKeywords) {
+		switch summonVerdictOf(st.recent, text, cfg.ActivationKeywords) {
+		case summonYes:
+			st.mode = modeActive
+			st.hits++
+			st.until = now.Add(time.Duration(cfg.ActivationWindowSeconds) * time.Second)
+			return Decision{Allow: true, Mode: modeActive.String(), Reason: "activated", Until: st.until}, nil
+		case summonNo:
+			return Decision{Allow: false, Mode: modeIdle.String(), Reason: "not_summon"}, nil
+		default: // summonUnsure → 模型裁决（锁外调，见 Decide）
+			return Decision{}, &pendingSummon{recent: append([]string(nil), st.recent...)}
+		}
 	}
 
-	return Decision{Allow: false, Mode: modeIdle.String(), Reason: "idle"}
+	return Decision{Allow: false, Mode: modeIdle.String(), Reason: "idle"}, nil
+}
+
+// applySummon 把模型裁决落成状态推进（持锁）。
+// rulesOnly=true 表示没有可用 judge（纯规则降级）→ 按「宁可漏激活别误激活」处理。
+func (g *Gate) applySummon(cfg Config, key string, summoned, rulesOnly bool) Decision {
+	now := time.Now()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.states[key]
+	if st == nil {
+		return Decision{Allow: false, Mode: modeIdle.String(), Reason: "idle"}
+	}
+	if !summoned {
+		reason := "not_related"
+		if rulesOnly {
+			reason = "not_related_rules"
+		}
+		return Decision{Allow: false, Mode: modeIdle.String(), Reason: reason}
+	}
+	st.mode = modeActive
+	st.hits++
+	st.until = now.Add(time.Duration(cfg.ActivationWindowSeconds) * time.Second)
+	return Decision{Allow: true, Mode: modeActive.String(), Reason: "activated_llm", Until: st.until}
 }
 
 // GateView 后台展示用的会话状态。
@@ -215,18 +277,28 @@ var interjectionKeywords = map[string]bool{
 	"我去": true, "我靠": true, "哎哟": true, "卧槽": true, "我的天": true,
 }
 
-// looksLikeSummon 判断消息里的激活词是「在叫 bot」还是「顺口提到」。
+// summonVerdict 激活判定的三态结果。
+type summonVerdict int
+
+const (
+	summonNo     summonVerdict = iota // 明确不是叫它
+	summonYes                         // 明确在叫它
+	summonUnsure                      // 规则判不了 → 交给模型裁决
+)
+
+// summonVerdictOf 用纯规则判断激活词是「在叫 bot」还是「顺口提到」。
 //
-// 规则（从明确到模糊）：
-//  1. 明确提及 → 不算：「X的」「X真/好/太/很」「看了X」「听说X」
-//  2. 明确召唤 → 算：「在吗」「出来」「叫」「帮」「查」「问」「呢」
-//  3. 纯感叹词（如「我去」）单独出现 → 不算
-//  4. 极短消息（≤6 字，基本只有称呼）→ 算
-//  5. 模糊长句 → 看最近几条：前文在聊 bot 就算，否则不算（宁可漏激活也别误激活）
-func looksLikeSummon(recent []string, text string, keywords []string) bool {
+// 只有三种能定论的情况给明确值，其余一律 unsure（交给模型）：
+//  1. 明确提及 → no：「X的」「X真/好/太/很」「看了X」「听说X」
+//  2. 明确召唤 → yes：「在吗」「出来」「叫」「帮」「查」「问」「呢」
+//  3. 纯感叹词（「我去」）→ no
+//
+// 极短称呼（「小八嘎」）和模糊长句都属于**判不了**——词表判断不了语气，
+// 这正是要模型走一轮的原因。
+func summonVerdictOf(recent []string, text string, keywords []string) summonVerdict {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	if lower == "" {
-		return false
+		return summonNo
 	}
 	hit := ""
 	for _, k := range keywords {
@@ -237,48 +309,35 @@ func looksLikeSummon(recent []string, text string, keywords []string) bool {
 		}
 	}
 	if hit == "" {
-		return false
+		return summonNo
 	}
 
 	// 1) 明确提及（在聊 bot 本身，不是叫它）
 	for _, suffix := range []string{"的", "真", "好", "太", "很", "挺", "最"} {
 		if strings.Contains(lower, hit+suffix) {
-			return false
+			return summonNo
 		}
 	}
 	for _, prefix := range []string{"看了", "听说", "关注", "提到", "上次"} {
 		if strings.Contains(lower, prefix+hit) {
-			return false
+			return summonNo
 		}
 	}
 
 	// 2) 明确召唤
 	for _, s := range []string{"在吗", "在不在", "出来", "滚出来", "叫", "帮", "查", "问", "呢", "来一下"} {
 		if strings.Contains(lower, s) {
-			return true
+			return summonYes
 		}
 	}
 
 	// 3) 感叹类激活词（"我去"这种日常感叹）：默认不算召唤。
 	//    注意不能按"消息长度"判——那会误伤「小八嘎」这种真称呼。
-	//    真要用它叫人时通常带"帮我/查/问"（已在规则 2 返回 true）。
+	//    真要用它叫人时通常带"帮我/查/问"（已在规则 2 返回 yes）。
 	if interjectionKeywords[hit] {
-		return false
+		return summonNo
 	}
 
-	// 4) 极短消息 ≈ 只有称呼
-	if len([]rune(lower)) <= 6 {
-		return true
-	}
-
-	// 5) 模糊：前文在聊 bot 才算
-	for _, r := range recent {
-		rl := strings.ToLower(r)
-		for _, k := range keywords {
-			if strings.Contains(rl, strings.ToLower(strings.TrimSpace(k))) {
-				return true
-			}
-		}
-	}
-	return false
+	// 其余：极短称呼 / 模糊长句 → 规则判不了，交给模型。
+	return summonUnsure
 }

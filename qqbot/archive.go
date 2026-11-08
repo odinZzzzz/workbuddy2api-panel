@@ -27,7 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
+	"github.com/linguo2625469/workbuddy2api-panel/qqbot/internal/safego"
 )
 
 // ArchiveRecord 一条归档消息（只留检索需要的字段，不存原始 OneBot 段）。

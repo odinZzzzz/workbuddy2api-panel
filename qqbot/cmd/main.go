@@ -22,8 +22,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/linguo2625469/workbuddy2api-panel/internal/qqbot"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
+	"github.com/linguo2625469/workbuddy2api-panel/qqbot"
+	"github.com/linguo2625469/workbuddy2api-panel/qqbot/internal/safego"
 )
 
 func main() {
@@ -66,6 +66,13 @@ func main() {
 			}
 		}
 	})
+
+	// 聊天记录归档：NapCat 只留滚动窗口（实测群 1169 条 / 约 8 天），
+	// 不主动拉就永久丢。启动即跑一次拿基线，之后按 archive_interval_seconds 增量。
+	if arch := br.Archive(); arch != nil {
+		interval := time.Duration(cfg.ArchiveIntervalSeconds) * time.Second
+		safego.Go("qqbot archive", func() { arch.Start(interval) })
+	}
 
 	safego.Go("qqbot main ticker", func() {
 		<-ctx.Done()

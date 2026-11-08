@@ -161,6 +161,11 @@ type Config struct {
 	// MemoryNotesPerUser 每用户保留几句原话（0 = 保留全部；Describe 仍只注入最近几条）。
 	MemoryNotesPerUser int `json:"memory_notes_per_user"`
 
+	// SummonJudgeEnabled 唤醒词语义裁决开关。
+	// 命中激活词但纯规则判不准时（极短称呼/模糊长句），走一轮模型判断"是不是在叫它"。
+	// 明确召唤/明确提及/感叹词仍由规则定论，不触发模型调用。
+	SummonJudgeEnabled bool `json:"summon_judge_enabled"`
+
 	// ArchiveEnabled 聊天记录归档开关：定时拉 OneBot 历史存 JSONL。
 	// NapCat 只留滚动窗口（实测群 1169 条 / 约 8 天），不归档就永久丢。
 	ArchiveEnabled bool `json:"archive_enabled"`
@@ -196,6 +201,7 @@ func Default() Config {
 		MemoryScope:            "per_user",
 		MemoryFile:             "data/users.json",
 		MemoryNotesPerUser:     0,
+		SummonJudgeEnabled:     true,
 		ArchiveEnabled:         true,
 		ArchiveIntervalSeconds: 1800,
 		MaxHistoryPairs:        8,

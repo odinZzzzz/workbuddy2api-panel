@@ -5,6 +5,9 @@ import (
 	"time"
 )
 
+// alwaysJudge 测试用：模糊情况一律判「是」（等价于旧的启发式放行）。
+var alwaysJudge = func([]string, string) bool { return true }
+
 func gateCfg() Config {
 	c := Default()
 	c.ActivationKeywords = []string{"小八嘎", "龙王"}
@@ -20,7 +23,7 @@ func gateCfg() Config {
 func TestGateIdleIgnoresPlainMessage(t *testing.T) {
 	g := NewGate()
 	c := gateCfg()
-	d := g.Decide(c, "group:1", "今天吃什么", false)
+	d := g.Decide(c, "group:1", "今天吃什么", false, nil)
 	if d.Allow || d.Reason != "idle" {
 		t.Fatalf("空闲态不该放行: %+v", d)
 	}
@@ -31,12 +34,12 @@ func TestGateActivation(t *testing.T) {
 	c := gateCfg()
 
 	g1 := NewGate()
-	if d := g1.Decide(c, "group:1", "小八嘎你在吗", false); !d.Allow || d.Reason != "activated" {
+	if d := g1.Decide(c, "group:1", "小八嘎你在吗", false, alwaysJudge); !d.Allow || d.Reason != "activated" {
 		t.Fatalf("激活词应激活: %+v", d)
 	}
 
 	g2 := NewGate()
-	if d := g2.Decide(c, "group:1", "在吗", true); !d.Allow || d.Reason != "activated" {
+	if d := g2.Decide(c, "group:1", "在吗", true, alwaysJudge); !d.Allow || d.Reason != "activated_at" {
 		t.Fatalf("@ 应激活: %+v", d)
 	}
 }
@@ -47,14 +50,14 @@ func TestGateActiveWindowExtends(t *testing.T) {
 	c := gateCfg()
 	c.ActivationWindowSeconds = 2
 
-	d1 := g.Decide(c, "group:1", "小八嘎", false)
+	d1 := g.Decide(c, "group:1", "小八嘎", false, alwaysJudge)
 	if !d1.Allow {
 		t.Fatalf("应激活: %+v", d1)
 	}
 	firstUntil := d1.Until
 
 	time.Sleep(1100 * time.Millisecond)
-	d2 := g.Decide(c, "group:1", "随便聊聊", false)
+	d2 := g.Decide(c, "group:1", "随便聊聊", false, nil)
 	if !d2.Allow || d2.Reason != "in_window" {
 		t.Fatalf("激活期内应放行: %+v", d2)
 	}
@@ -64,7 +67,7 @@ func TestGateActiveWindowExtends(t *testing.T) {
 
 	// 不再说话，等窗口过去 → 回到 idle
 	time.Sleep(2200 * time.Millisecond)
-	if d3 := g.Decide(c, "group:1", "还在吗", false); d3.Allow || d3.Reason != "idle" {
+	if d3 := g.Decide(c, "group:1", "还在吗", false, alwaysJudge); d3.Allow || d3.Reason != "idle" {
 		t.Fatalf("窗口过期应回 idle: %+v", d3)
 	}
 }
@@ -74,10 +77,10 @@ func TestGateInterruptThenSilent(t *testing.T) {
 	g := NewGate()
 	c := gateCfg()
 
-	if d := g.Decide(c, "group:1", "小八嘎", false); !d.Allow {
+	if d := g.Decide(c, "group:1", "小八嘎", false, alwaysJudge); !d.Allow {
 		t.Fatalf("先激活: %+v", d)
 	}
-	d := g.Decide(c, "group:1", "闭嘴", false)
+	d := g.Decide(c, "group:1", "闭嘴", false, nil)
 	if d.Allow || d.Reason != "interrupted" || d.Mode != "silent" {
 		t.Fatalf("中断词应转静默: %+v", d)
 	}
@@ -86,7 +89,7 @@ func TestGateInterruptThenSilent(t *testing.T) {
 		text string
 		at   bool
 	}{{"小八嘎出来", false}, {"在吗", true}, {"/help", false}} {
-		if got := g.Decide(c, "group:1", tc.text, tc.at); got.Allow {
+		if got := g.Decide(c, "group:1", tc.text, tc.at, alwaysJudge); got.Allow {
 			t.Errorf("静默期内不应放行 %q: %+v", tc.text, got)
 		}
 	}
@@ -98,12 +101,12 @@ func TestGateSilenceExpires(t *testing.T) {
 	c := gateCfg()
 	c.SilenceSeconds = 1
 
-	g.Decide(c, "group:1", "闭嘴", false) // idle 下也能被叫停
-	if d := g.Decide(c, "group:1", "小八嘎", false); d.Allow {
+	g.Decide(c, "group:1", "闭嘴", false, alwaysJudge) // idle 下也能被叫停
+	if d := g.Decide(c, "group:1", "小八嘎", false, alwaysJudge); d.Allow {
 		t.Fatalf("静默期内不该放行: %+v", d)
 	}
 	time.Sleep(1200 * time.Millisecond)
-	if d := g.Decide(c, "group:1", "小八嘎", false); !d.Allow || d.Reason != "activated" {
+	if d := g.Decide(c, "group:1", "小八嘎", false, alwaysJudge); !d.Allow || (d.Reason != "activated" && d.Reason != "activated_llm") {
 		t.Fatalf("静默到期后应可重新激活: %+v", d)
 	}
 }
@@ -112,8 +115,8 @@ func TestGateSilenceExpires(t *testing.T) {
 func TestGatePerChatIsolation(t *testing.T) {
 	g := NewGate()
 	c := gateCfg()
-	g.Decide(c, "group:1", "闭嘴", false)
-	if d := g.Decide(c, "group:2", "小八嘎", false); !d.Allow {
+	g.Decide(c, "group:1", "闭嘴", false, nil)
+	if d := g.Decide(c, "group:2", "小八嘎", false, alwaysJudge); !d.Allow {
 		t.Fatalf("另一个群不该受静默影响: %+v", d)
 	}
 }
@@ -122,8 +125,8 @@ func TestGatePerChatIsolation(t *testing.T) {
 func TestGateSnapshot(t *testing.T) {
 	g := NewGate()
 	c := gateCfg()
-	g.Decide(c, "group:1", "小八嘎", false)
-	g.Decide(c, "group:2", "闭嘴", false)
+	g.Decide(c, "group:1", "小八嘎", false, alwaysJudge)
+	g.Decide(c, "group:2", "闭嘴", false, nil)
 	views := g.Snapshot()
 	if len(views) != 2 {
 		t.Fatalf("应有 2 条状态，得到 %d", len(views))
@@ -145,10 +148,10 @@ func TestGateCalmCommand(t *testing.T) {
 	c.CalmSeconds = 300
 
 	// 激活态下冷静
-	if d := g.Decide(c, "group:1", "小八嘎", false); !d.Allow {
+	if d := g.Decide(c, "group:1", "小八嘎", false, alwaysJudge); !d.Allow {
 		t.Fatalf("先激活: %+v", d)
 	}
-	d := g.Decide(c, "group:1", "冷静", true)
+	d := g.Decide(c, "group:1", "冷静", true, nil)
 	if d.Allow || d.Reason != "calm" || d.Mode != "silent" {
 		t.Fatalf("@+冷静 应转冷静期: %+v", d)
 	}
@@ -156,7 +159,7 @@ func TestGateCalmCommand(t *testing.T) {
 		t.Errorf("冷静期应约 5 分钟，实际剩余 %v", time.Until(d.Until))
 	}
 	// 冷静期内一切照旧不理
-	if got := g.Decide(c, "group:1", "小八嘎", false); got.Allow {
+	if got := g.Decide(c, "group:1", "小八嘎", false, alwaysJudge); got.Allow {
 		t.Fatalf("冷静期内不该放行: %+v", got)
 	}
 
@@ -166,8 +169,8 @@ func TestGateCalmCommand(t *testing.T) {
 	c2.SilenceSeconds = 60
 	c2.CalmSeconds = 300
 	c2.CalmKeywords = []string{"冷静"}
-	d1 := g2.Decide(c2, "group:2", "闭嘴", false)
-	d2 := g2.Decide(c2, "group:2", "冷静", true)
+	d1 := g2.Decide(c2, "group:2", "闭嘴", false, nil)
+	d2 := g2.Decide(c2, "group:2", "冷静", true, nil)
 	if !d2.Until.After(d1.Until) {
 		t.Errorf("冷静指令应延长静默：before=%v after=%v", d1.Until, d2.Until)
 	}
@@ -178,8 +181,8 @@ func TestGateCalmRequiresAt(t *testing.T) {
 	g := NewGate()
 	c := gateCfg()
 	c.CalmKeywords = []string{"冷静"}
-	g.Decide(c, "group:1", "小八嘎", false) // 激活
-	d := g.Decide(c, "group:1", "我要冷静一下", false)
+	g.Decide(c, "group:1", "小八嘎", false, alwaysJudge) // 激活
+	d := g.Decide(c, "group:1", "我要冷静一下", false, nil)
 	if !d.Allow {
 		t.Fatalf("不带 @ 的冷静不该触发冷静期: %+v", d)
 	}

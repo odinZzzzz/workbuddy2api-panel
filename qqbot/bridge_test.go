@@ -452,7 +452,7 @@ func TestGateIsRoomScoped(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	post(1001, "甲", "小八嘎") // A 激活房间
+	post(1001, "甲", "小八嘎在吗") // A 激活房间：明确召唤，不依赖 judge 回包
 	time.Sleep(300 * time.Millisecond)
 	post(1002, "乙", "今天吃啥") // B 说话：房间已激活 → 应受理
 	deadline := time.Now().Add(3 * time.Second)

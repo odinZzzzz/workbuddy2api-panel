@@ -318,7 +318,7 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 	// "激活了但没反应"（记忆/上下文才按人隔离，见 chatKey）。
 	if b.gate != nil {
 		gateKey := chatKey(&ev, false)
-		d := b.gate.Decide(b.cfg(), gateKey, text, atBot)
+		d := b.gate.Decide(b.cfg(), gateKey, text, atBot, b.summonJudge)
 		// 私聊里 idle 视为放行（不需要激活词）；silent/calm/interrupted 仍然生效
 		if ev.MessageType == "private" && d.Reason == "idle" {
 			d.Allow = true

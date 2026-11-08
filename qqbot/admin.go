@@ -3,7 +3,7 @@ package qqbot
 import (
 	"encoding/json"
 	"fmt"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
+	"github.com/linguo2625469/workbuddy2api-panel/qqbot/internal/safego"
 	"io"
 	"log"
 	"net"
