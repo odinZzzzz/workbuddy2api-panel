@@ -19,12 +19,13 @@ func gateCfg() Config {
 	return c
 }
 
-// 空闲态：没有激活词、也没 @ → 不理。
+// 纯规则降级（judge=nil）：没有激活词也没 @ 的普通消息不理。
+// 注意语义变化：正常模式下这类消息会进「能否插话」判定，只有 judge 缺失时才直接静默。
 func TestGateIdleIgnoresPlainMessage(t *testing.T) {
 	g := NewGate()
 	c := gateCfg()
 	d := g.Decide(c, "group:1", "今天吃什么", false, nil)
-	if d.Allow || d.Reason != "idle" {
+	if d.Allow || d.Reason != "no_chime_rules" {
 		t.Fatalf("空闲态不该放行: %+v", d)
 	}
 }
@@ -50,7 +51,7 @@ func TestGateActiveWindowExtends(t *testing.T) {
 	c := gateCfg()
 	c.ActivationWindowSeconds = 2
 
-	d1 := g.Decide(c, "group:1", "小八嘎", false, alwaysJudge)
+	d1 := g.Decide(c, "group:1", "小八嘎在吗", false, alwaysJudge) // 明确召唤：开激活窗口
 	if !d1.Allow {
 		t.Fatalf("应激活: %+v", d1)
 	}
@@ -65,10 +66,10 @@ func TestGateActiveWindowExtends(t *testing.T) {
 		t.Errorf("续期应把到期时间往后推：first=%v now=%v", firstUntil, d2.Until)
 	}
 
-	// 不再说话，等窗口过去 → 回到 idle
+	// 不再说话，等窗口过去 → 回到不激活（纯规则模式下普通消息不插）
 	time.Sleep(2200 * time.Millisecond)
-	if d3 := g.Decide(c, "group:1", "还在吗", false, alwaysJudge); d3.Allow || d3.Reason != "idle" {
-		t.Fatalf("窗口过期应回 idle: %+v", d3)
+	if d3 := g.Decide(c, "group:1", "随便聊聊别的", false, nil); d3.Allow || d3.Reason != "no_chime_rules" {
+		t.Fatalf("窗口过期后普通消息应静默: %+v", d3)
 	}
 }
 
@@ -106,7 +107,7 @@ func TestGateSilenceExpires(t *testing.T) {
 		t.Fatalf("静默期内不该放行: %+v", d)
 	}
 	time.Sleep(1200 * time.Millisecond)
-	if d := g.Decide(c, "group:1", "小八嘎", false, alwaysJudge); !d.Allow || (d.Reason != "activated" && d.Reason != "activated_llm") {
+	if d := g.Decide(c, "group:1", "小八嘎", false, alwaysJudge); !d.Allow || (d.Reason != "activated" && d.Reason != "chime_in") {
 		t.Fatalf("静默到期后应可重新激活: %+v", d)
 	}
 }
@@ -125,7 +126,7 @@ func TestGatePerChatIsolation(t *testing.T) {
 func TestGateSnapshot(t *testing.T) {
 	g := NewGate()
 	c := gateCfg()
-	g.Decide(c, "group:1", "小八嘎", false, alwaysJudge)
+	g.Decide(c, "group:1", "小八嘎在吗", false, alwaysJudge)
 	g.Decide(c, "group:2", "闭嘴", false, nil)
 	views := g.Snapshot()
 	if len(views) != 2 {
@@ -181,7 +182,7 @@ func TestGateCalmRequiresAt(t *testing.T) {
 	g := NewGate()
 	c := gateCfg()
 	c.CalmKeywords = []string{"冷静"}
-	g.Decide(c, "group:1", "小八嘎", false, alwaysJudge) // 激活
+	g.Decide(c, "group:1", "小八嘎在吗", false, alwaysJudge) // 激活
 	d := g.Decide(c, "group:1", "我要冷静一下", false, nil)
 	if !d.Allow {
 		t.Fatalf("不带 @ 的冷静不该触发冷静期: %+v", d)

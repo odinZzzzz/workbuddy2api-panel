@@ -42,8 +42,11 @@ func TestSummonVerdictOf(t *testing.T) {
 	}
 }
 
-// 规则判不了时（unsure）才调模型；能定论时一次都不调（省钱省延迟）。
-func TestDecideCallsJudgeOnlyWhenUnsure(t *testing.T) {
+// judge 调用时机：快通道（@ / 明确召唤）不调，其余都调。
+//
+// 2026-11-08 语义变化：原来是「规则判不了才调」，现在取消唤醒词强制后，
+// 普通消息也要进判定 —— 只有 @ 和明确召唤能走规则快通道。
+func TestDecideJudgeInvocation(t *testing.T) {
 	mk := func() (*Gate, Config) {
 		cfg := Default()
 		cfg.ActivationKeywords = []string{"小八嘎"}
@@ -67,18 +70,18 @@ func TestDecideCallsJudgeOnlyWhenUnsure(t *testing.T) {
 		t.Errorf("应放行且 reason=activated，实际 %+v", d)
 	}
 
-	// 2) 明确提及：不调 judge，且不放行
+	// 2) 明确提及：**也要判定**（在聊它的事，它可以接一句），judge 说能插就放行
 	g2, cfg2 := mk()
 	called2 := 0
 	d2 := g2.Decide(cfg2, "group:2", "小八嘎的视频真好看", false, func([]string, string) bool {
 		called2++
 		return true
 	})
-	if called2 != 0 {
-		t.Errorf("明确提及不该调 judge，实际 %d 次", called2)
+	if called2 != 1 {
+		t.Errorf("明确提及也要判定能否插话，应调 1 次 judge，实际 %d 次", called2)
 	}
-	if d2.Allow {
-		t.Error("明确提及不该放行")
+	if !d2.Allow || d2.Reason != "chime_in" {
+		t.Errorf("judge 说能插 → 应放行且 reason=chime_in，实际 %+v", d2)
 	}
 
 	// 3) 模糊：调 judge，judge 说是 → 放行
@@ -94,8 +97,8 @@ func TestDecideCallsJudgeOnlyWhenUnsure(t *testing.T) {
 	if called3 != 1 {
 		t.Errorf("模糊情况应恰好调 1 次 judge，实际 %d", called3)
 	}
-	if !d3.Allow || d3.Reason != "activated_llm" {
-		t.Errorf("judge 说是 → 应放行且 reason=activated_llm，实际 %+v", d3)
+	if !d3.Allow || d3.Reason != "chime_in" {
+		t.Errorf("judge 说是 → 应放行且 reason=chime_in，实际 %+v", d3)
 	}
 
 	// 4) 模糊 + judge 说否 → 不放行
@@ -104,8 +107,8 @@ func TestDecideCallsJudgeOnlyWhenUnsure(t *testing.T) {
 	if d4.Allow {
 		t.Error("judge 说否 → 不该放行")
 	}
-	if d4.Reason != "not_related" {
-		t.Errorf("reason 应为 not_related，实际 %q", d4.Reason)
+	if d4.Reason != "no_chime" {
+		t.Errorf("reason 应为 no_chime，实际 %q", d4.Reason)
 	}
 
 	// 5) judge=nil（降级）：模糊情况按否处理
@@ -114,8 +117,8 @@ func TestDecideCallsJudgeOnlyWhenUnsure(t *testing.T) {
 	if d5.Allow {
 		t.Error("judge=nil 时应按否处理")
 	}
-	if d5.Reason != "not_related_rules" {
-		t.Errorf("reason 应为 not_related_rules，实际 %q", d5.Reason)
+	if d5.Reason != "no_chime_rules" {
+		t.Errorf("reason 应为 no_chime_rules，实际 %q", d5.Reason)
 	}
 }
 
@@ -138,25 +141,25 @@ func TestDecideAtAlwaysAllows(t *testing.T) {
 	}
 }
 
-// 模型回答解析：是/否 都容错，「不是」不能被当成「是」。
-func TestParseSummonVerdict(t *testing.T) {
+// 模型回答解析：插/不插都要容错，「不插」不能被当成「插」。
+func TestParseChimeVerdict(t *testing.T) {
 	cases := map[string]bool{
-		"是":         true,
-		"是的":        true,
-		"是。":        true,
-		"算":         true,
+		"插":         true,
+		"插。":        true,
+		"可以":        true,
+		"该说":        true,
+		"不插":        false,
+		"不插，人家在聊私事": false,
+		"别插":        false,
+		"不":         false,
 		"否":         false,
-		"不是":        false,
-		"不算":        false,
-		"无关":        false,
-		"否，他在问别人":   false,
-		"不是，这是在说视频": false,
-		"":          false, // 空按否
-		"我不确定":      false, // 解析不了按否
+		"":          false, // 空按不插
+		"我不确定":      false, // 解析不了按不插
+		"skip":      false,
 	}
 	for ans, want := range cases {
-		if got := parseSummonVerdict(ans); got != want {
-			t.Errorf("parseSummonVerdict(%q) = %v, want %v", ans, got, want)
+		if got := parseChimeVerdict(ans); got != want {
+			t.Errorf("parseChimeVerdict(%q) = %v, want %v", ans, got, want)
 		}
 	}
 }

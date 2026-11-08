@@ -318,7 +318,7 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 	// "激活了但没反应"（记忆/上下文才按人隔离，见 chatKey）。
 	if b.gate != nil {
 		gateKey := chatKey(&ev, false)
-		d := b.gate.Decide(b.cfg(), gateKey, text, atBot, b.summonJudge)
+		d := b.gate.Decide(b.cfg(), gateKey, text, atBot, b.canChimeIn)
 		// 私聊里 idle 视为放行（不需要激活词）；silent/calm/interrupted 仍然生效
 		if ev.MessageType == "private" && d.Reason == "idle" {
 			d.Allow = true
@@ -467,6 +467,8 @@ func (b *Bridge) allow(userID int64) bool {
 // text 是给模型看的（可能带 @ 元信息），historyText 是入历史的用户原话——
 // 两者必须分开：元信息混进历史会让模型以为用户说过那些话（人称错乱）。
 func (b *Bridge) reply(ev *Event, key, name, text, historyText string, atTargets []int64, prompt string, images []string) {
+	// 生成开始时间：发送前二次分析拿它当基准，判断这期间有没有新消息。
+	startedAt := time.Now()
 	answer, err := b.chat(key, ev, text, historyText, atTargets, prompt, images)
 	if err != nil {
 		b.chatFailures.Add(1)
@@ -486,6 +488,17 @@ func (b *Bridge) reply(ev *Event, key, name, text, historyText string, atTargets
 	}
 	// 日志截断放宽到 400：120 太短，长回复（赛季任务/改枪码）在日志里看不出是否完整，
 	// 排查"发出去没/截断没"时反而要重启改代码。400 足够看清结构又不至于刷屏。
+	// 发送前二次分析：生成要几秒到十几秒，这期间群里可能已经抢答/改口/换话题。
+	// 只在确有新消息时才问（安静时零成本）；含分享码的回复由 stillFits 内部跳过。
+	if fresh := b.gate.MessagesSince(chatKey(ev, false), startedAt); len(fresh) > 0 {
+		if !b.stillFits(answer, fresh) {
+			b.state.note(RecentEvent{Time: time.Now(), Type: ev.MessageType, Group: ev.GroupID,
+				User: ev.UserID, Nick: name, Runes: len([]rune(answer)), Action: "recheck_dropped"})
+			log.Printf("[qqbot] 回复已不合时宜，丢弃（生成期间 %d 条新消息）: %s",
+				len(fresh), truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 120))
+			return
+		}
+	}
 	log.Printf("[qqbot] reply → %s: %s", key, truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 400))
 	if err := b.send(ev, answer); err != nil {
 		b.sendFailures.Add(1)

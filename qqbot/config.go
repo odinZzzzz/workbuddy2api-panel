@@ -161,10 +161,23 @@ type Config struct {
 	// MemoryNotesPerUser 每用户保留几句原话（0 = 保留全部；Describe 仍只注入最近几条）。
 	MemoryNotesPerUser int `json:"memory_notes_per_user"`
 
-	// SummonJudgeEnabled 唤醒词语义裁决开关。
-	// 命中激活词但纯规则判不准时（极短称呼/模糊长句），走一轮模型判断"是不是在叫它"。
-	// 明确召唤/明确提及/感叹词仍由规则定论，不触发模型调用。
+	// SummonJudgeEnabled 语义裁决开关（判断"这句话该不该插"）。
+	// 命中激活词但纯规则判不准时（极短称呼/模糊长句/提到了它），
+	// 走一轮模型判断能不能插话。明确召唤（在吗/出来/帮/查）和感叹词（我去）
+	// 仍由规则定论，不触发模型调用。
 	SummonJudgeEnabled bool `json:"summon_judge_enabled"`
+
+	// RecheckEnabled 发送前二次分析：回复生成期间若来了新消息，再问一次"这话还合适吗"。
+	// 群里安静时零成本（没有新消息就不问）；含分享码的回复始终跳过重判。
+	RecheckEnabled bool `json:"recheck_enabled"`
+
+	// NoProactive 关掉"主动插话"：只回 @ 和明确召唤，其余全部不判。
+	// 嫌它话多时一键关掉，比调节流参数快。
+	NoProactive bool `json:"no_proactive"`
+	// ProactiveCooldownSeconds 主动插话后的冷却（秒，默认 300）。
+	ProactiveCooldownSeconds int `json:"proactive_cooldown_seconds"`
+	// ProactivePerHour 每小时主动插话上限（默认 6，0 = 不限）。
+	ProactivePerHour int `json:"proactive_per_hour"`
 
 	// ArchiveEnabled 聊天记录归档开关：定时拉 OneBot 历史存 JSONL。
 	// NapCat 只留滚动窗口（实测群 1169 条 / 约 8 天），不归档就永久丢。
@@ -192,32 +205,34 @@ type Config struct {
 // Default 返回安全的默认值：白名单空、群里必须 @、无记忆。
 func Default() Config {
 	return Config{
-		Enabled:                false,
-		Listen:                 "127.0.0.1:8090",
-		OneBotAPI:              "http://127.0.0.1:8091",
-		GatewayBase:            "http://127.0.0.1:7863/v1",
-		Model:                  "cn:deepseek-v4-flash",
-		RequireAtInGroup:       true,
-		MemoryScope:            "per_user",
-		MemoryFile:             "data/users.json",
-		MemoryNotesPerUser:     0,
-		SummonJudgeEnabled:     true,
-		ArchiveEnabled:         true,
-		ArchiveIntervalSeconds: 1800,
-		MaxHistoryPairs:        8,
-		SessionTTLMinutes:      30,
-		RatePerMinute:          6,
-		MaxReplyRunes:          1200,
-		TimeoutSeconds:         120,
-		ChartFont:              "/usr/share/fonts/chinese/simhei.ttf",
-		KkrbEnabled:            true,
-		KkrbCacheMinutes:       10,
-		KBEnabled:              true,
-		PersonaAltSeconds:      600,
-		AngerThreshold:         100,
-		AngerMildGain:          25,
-		AngerDecay:             12,
-		MildKeywords:           []string{"蠢", "垃圾", "sb", "笨蛋", "白痴", "没用", "烦人", "菜"},
+		Enabled:                  false,
+		Listen:                   "127.0.0.1:8090",
+		OneBotAPI:                "http://127.0.0.1:8091",
+		GatewayBase:              "http://127.0.0.1:7863/v1",
+		Model:                    "cn:deepseek-v4-flash",
+		RequireAtInGroup:         true,
+		MemoryScope:              "per_user",
+		MemoryFile:               "data/users.json",
+		MemoryNotesPerUser:       0,
+		SummonJudgeEnabled:       true,
+		ProactiveCooldownSeconds: 300,
+		ProactivePerHour:         6,
+		ArchiveEnabled:           true,
+		ArchiveIntervalSeconds:   1800,
+		MaxHistoryPairs:          8,
+		SessionTTLMinutes:        30,
+		RatePerMinute:            6,
+		MaxReplyRunes:            1200,
+		TimeoutSeconds:           120,
+		ChartFont:                "/usr/share/fonts/chinese/simhei.ttf",
+		KkrbEnabled:              true,
+		KkrbCacheMinutes:         10,
+		KBEnabled:                true,
+		PersonaAltSeconds:        600,
+		AngerThreshold:           100,
+		AngerMildGain:            25,
+		AngerDecay:               12,
+		MildKeywords:             []string{"蠢", "垃圾", "sb", "笨蛋", "白痴", "没用", "烦人", "菜"},
 		// 只留明确的直接辱骂：蠢/垃圾/sb/笨蛋/白痴 这类容易误伤（"垃圾回收器"、
 		// "这设计真蠢"），一律不算攻击——宁可漏判，也不要动不动切龙王。
 		AttackKeywords: []string{"傻逼", "煞笔", "智障", "弱智", "你妈", "去死", "滚蛋", "狗东西", "人工智障", "蠢货"},
