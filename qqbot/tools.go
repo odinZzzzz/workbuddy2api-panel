@@ -652,6 +652,22 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return tc.b.summaryOf(tc.ev, "", nil), nil
 		})
 
+	add("douyin_hot", "抖音热榜（当前热门+热度值）。问「抖音上什么火/有什么热梗」时用。",
+		obj(map[string]any{
+			"limit": map[string]any{"type": "integer", "description": "取前几条，默认 10，上限 20"},
+		}),
+		func(tc toolContext, args json.RawMessage) (string, error) {
+			var in struct {
+				Limit int `json:"limit"`
+			}
+			_ = json.Unmarshal(args, &in)
+			items, err := fetchDouyinHot(false)
+			if err != nil {
+				return "", err // 拿不到就说拿不到，不许编
+			}
+			return renderDouyinHot(items, in.Limit), nil
+		})
+
 	add("search_history", "查群聊历史（谁何时说过什么），只查当前群。",
 		obj(map[string]any{
 			"keyword": map[string]any{"type": "string", "description": "关键词，不区分大小写"},
