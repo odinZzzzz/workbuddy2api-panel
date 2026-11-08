@@ -318,10 +318,22 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 	// "激活了但没反应"（记忆/上下文才按人隔离，见 chatKey）。
 	if b.gate != nil {
 		gateKey := chatKey(&ev, false)
-		d := b.gate.Decide(b.cfg(), gateKey, text, atBot, b.canChimeIn)
-		// 私聊里 idle 视为放行（不需要激活词）；silent/calm/interrupted 仍然生效
-		if ev.MessageType == "private" && d.Reason == "idle" {
-			d.Allow = true
+		// 「能不能插话」只对群聊有意义：私聊是直接对话，一条条都得应。
+		// 传 nil judge 让 gate 在私聊走纯规则降级，不白烧一次模型调用。
+		var judge ChimeJudge
+		if ev.MessageType != "private" {
+			judge = b.canChimeIn
+		}
+		d := b.gate.Decide(b.cfg(), gateKey, text, atBot, judge)
+		// 私聊：只有「被叫停」的三种状态不放行，其余一律回。
+		// 不能只看 idle——判完 reason 变成 no_chime_rules 也算"该回"。
+		if ev.MessageType == "private" {
+			switch d.Reason {
+			case "silent", "calm", "interrupted":
+				// 用户明确叫停：继续不放行
+			default:
+				d.Allow = true
+			}
 		}
 		// 好感度按闸门结果增减（确定性规则，不调模型）
 		if b.mem != nil {
