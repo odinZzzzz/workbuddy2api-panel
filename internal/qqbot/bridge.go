@@ -345,8 +345,14 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// 用户原话。**记忆和历史只能存这个**——下面拼的 @ 说明是给模型的元信息，
+	// 一旦混进 notes/history，模型会把"（本条还 @ 了：…）"当成用户说过的话，
+	// 表现为人称错乱、答非所问（2026-11-08 实测：notes 里真存进了这条说明）。
+	rawText := text
+
 	// 把"本条 @ 了谁"告诉模型：否则它只会看到被剥掉 @ 的纯文本，
 	// 遇到"@某人 总结一下"时根本不知道要总结谁，只能拿说话人凑数（实测踩过）。
+	// 只影响本轮 prompt，不落记忆、不进历史。
 	if others := otherAtTargets(atTargets, ev.SelfID); len(others) > 0 {
 		var names []string
 		for _, uid := range others {
@@ -389,8 +395,9 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 先记下这次发言（人设记忆），再生成回复。
+	// 用 rawText：加工后的 text 带 @ 元信息，记进去会污染"他说过"。
 	if b.mem != nil {
-		b.mem.Observe(ev.UserID, name, text)
+		b.mem.Observe(ev.UserID, name, rawText)
 	}
 	// 顺手刷新画像（昵称/等级/签名/号位数）：异步、一天一次，失败静默。
 	b.refreshProfileAsync(ev.UserID)
@@ -413,7 +420,7 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	safeGo("reply", func() { b.reply(&ev, key, name, text, atTargets, prompt, visionURLs) })
+	safeGo("reply", func() { b.reply(&ev, key, name, text, rawText, atTargets, prompt, visionURLs) })
 }
 
 // allow 令牌桶限速：每用户每分钟 RatePerMinute 次（0 = 不限）。
@@ -455,8 +462,12 @@ func (b *Bridge) allow(userID int64) bool {
 }
 
 // reply 调网关拿回复并发出。
-func (b *Bridge) reply(ev *Event, key, name, text string, atTargets []int64, prompt string, images []string) {
-	answer, err := b.chat(key, ev, text, atTargets, prompt, images)
+// reply 生成并发送回复。
+//
+// text 是给模型看的（可能带 @ 元信息），historyText 是入历史的用户原话——
+// 两者必须分开：元信息混进历史会让模型以为用户说过那些话（人称错乱）。
+func (b *Bridge) reply(ev *Event, key, name, text, historyText string, atTargets []int64, prompt string, images []string) {
+	answer, err := b.chat(key, ev, text, historyText, atTargets, prompt, images)
 	if err != nil {
 		b.chatFailures.Add(1)
 		log.Printf("[qqbot] chat failed key=%s user=%s: %v", key, name, err)
@@ -540,7 +551,8 @@ func (b *Bridge) runCommand(ev *Event, key, name, cmd, arg string, atTargets []i
 }
 
 // chat 走网关 /chat/completions（非流式），带会话历史。
-func (b *Bridge) chat(key string, ev *Event, userText string, atTargets []int64, prompt string, images []string) (string, error) {
+// chat 走一轮带工具的对话。userText 给模型，historyText 入历史（原话）。
+func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTargets []int64, prompt string, images []string) (string, error) {
 	uid := ev.UserID
 	msgs := b.buildMessagesWithPrompt(key, uid, userText, prompt)
 	if len(images) > 0 && len(msgs) > 0 {
@@ -608,7 +620,9 @@ func (b *Bridge) chat(key string, ev *Event, userText string, atTargets []int64,
 	if stripped := stripVerdict(answer); strings.TrimSpace(stripped) != "" {
 		answer = strings.TrimSpace(stripped)
 	}
-	b.appendHistory(key, userText, answer)
+	// 历史存**原话**：模型看到的是加工后的 userText，但下一轮它要读的是"用户当时说了什么"。
+	// 存加工后的文本会让 @ 元信息在历史里反复出现，把对话越带越偏。
+	b.appendHistory(key, historyText, answer)
 	return answer, nil
 }
 
