@@ -257,8 +257,15 @@ func (a *Archive) Sync() (int, error) {
 	if a.api == "" {
 		return 0, fmt.Errorf("archive: onebot api 未配置")
 	}
-	// 拉取上限：实测群 1169 条封顶，传更大也只给这些。首跑用它拿满基线。
-	const fetchCount = 5000
+	// 拉取上限：**只补最近 100 条**，不要全量重扫。
+	//
+	// 血的教训（2026-11-07）：原来传 5000，NapCat 要逐条解析消息段（语音还要单独取
+	// URL），一次解析 900+ 条直接把连接池打满——日志报 `Maximum number of clients
+	// reached` + `GetGroupPttUrl undefined`，客户端异常退出，QQ 掉登录态并被风控，
+	// bot 整整 15 小时没响应。
+	// 现在实时归档是主路径（事件驱动），兜底 Sync 只需补"上次之后漏的那几条"，
+	// 100 条足够覆盖几分钟到几小时的断档。
+	const fetchCount = 100
 	var fetched []ArchiveRecord
 	var firstErr error
 	for _, gid := range a.groups {
