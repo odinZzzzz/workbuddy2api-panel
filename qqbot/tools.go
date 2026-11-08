@@ -652,6 +652,32 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return tc.b.summaryOf(tc.ev, "", nil), nil
 		})
 
+	add("douyin_read", "读抖音视频（标题/数据/文案/热评）。用户发抖音分享链接时用。",
+		obj(map[string]any{
+			"url": map[string]any{"type": "string", "description": "抖音分享链接（v.douyin.com/xxx）或视频页 URL"},
+		}, "url"),
+		func(tc toolContext, args json.RawMessage) (string, error) {
+			if tc.b.cfg().DouyinReaderURL == "" {
+				return "", fmt.Errorf("读抖音能力未启用")
+			}
+			var in struct {
+				URL string `json:"url"`
+			}
+			_ = json.Unmarshal(args, &in)
+			in.URL = strings.TrimSpace(in.URL)
+			if in.URL == "" {
+				return "", fmt.Errorf("需要 url")
+			}
+			r, err := tc.b.douyinReaderRequest("/read", map[string]any{"url": in.URL, "wait_ms": 7000})
+			if err != nil {
+				return "", err
+			}
+			if !r.OK {
+				return "", fmt.Errorf("读取失败：%s", r.Error)
+			}
+			return renderDouyinRead(r), nil
+		})
+
 	add("douyin_hot", "抖音热榜（当前热门+热度值）。问「抖音上什么火/有什么热梗」时用。",
 		obj(map[string]any{
 			"limit": map[string]any{"type": "integer", "description": "取前几条，默认 10，上限 20"},

@@ -167,6 +167,12 @@ type Config struct {
 	// 仍由规则定论，不触发模型调用。
 	SummonJudgeEnabled bool `json:"summon_judge_enabled"`
 
+	// DouyinReaderURL 抖音读取服务地址（本机 ego 浏览器服务经 frp 暴露给 bot）。
+	// 空 = 不提供「读抖音」能力；服务慢（一次 8~10 秒，浏览器串行），群里别催。
+	DouyinReaderURL string `json:"douyin_reader_url"`
+	// DouyinReaderToken 抖音读取服务的 Bearer token（服务在公网端口，必须鉴权）。
+	DouyinReaderToken string `json:"douyin_reader_token"`
+
 	// RecheckEnabled 发送前二次分析：回复生成期间若来了新消息，再问一次"这话还合适吗"。
 	// 群里安静时零成本（没有新消息就不问）；含分享码的回复始终跳过重判。
 	RecheckEnabled bool `json:"recheck_enabled"`

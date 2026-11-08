@@ -128,7 +128,7 @@ func TestChatToolLoop(t *testing.T) {
 // wantTools 全部工具。新增工具时**必须**同步这里。
 var wantTools = []string{
 	"add_gunsmith_code", "chart_events", "chart_market", "chart_password", "daily_password",
-	"douyin_hot", "draw_chart", "draw_sticker", "get_sticker_template", "gunsmith_card_list", "gunsmith_code",
+	"douyin_hot", "douyin_read", "draw_chart", "draw_sticker", "get_sticker_template", "gunsmith_card_list", "gunsmith_code",
 	"list_sticker_templates", "market", "official_news", "poke_user", "recall_user",
 	"remember_note", "search_history", "send_face", "send_pet", "send_sticker", "send_voice",
 }
