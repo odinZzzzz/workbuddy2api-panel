@@ -164,25 +164,34 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 		}
 	}
 	// 到期优先（prefer_expiring）：在同一成本层（"同类型账号"）的候选里，只保留
-	// 最早到期的那一组。分组粒度是自然日——同一天到期的账号共享流量（组内仍按
-	// 权重加权随机），避免"只有到期最早的那一个号承接全部流量"。
-	// 这是确定性排序，取代此前 ×3 的软偏好：号一多 ×3 会被其他权重摊薄，
-	// 结果常常选不到真正快过期的号，积分就白作废了。
-	// 没有任何账号存在到期压力时保持原样（不改变纯负载均衡行为）。
+	// **紧迫度最高**的那一批。
+	//
+	// 借鉴上游 1.16.0 的三档策略（没有整包引入，只取两条原理）：
+	//   ①紧迫档位：24h 内到期 ×3 / 72h 内 ×2 / 更远 ×1
+	//   ②金额占比：窗口内到期 / 总余额（封顶 1）——"剩下的钱里有多少马上要烂掉"
+	// 紧迫度 = 档位 × 占比。
+	//
+	// 为什么必须乘占比：旧实现只按"最早到期日"分组，于是「明天到期但只剩 1 分」的号
+	// 会把「明天到期、还剩 50 万」的号一起挤出候选——真正该救的积分反而没人用。
+	// 上游用 1.5 倍加权门槛解决同类问题（分量不够就不许插队），这里用占比直接表达，
+	// 效果一致且不必额外引入常量。
+	//
+	// 同档并列（score 接近）时仍按原逻辑在组内加权随机，避免"只有最快到期那一个号
+	// 承接全部流量"。
 	if p.preferExpiring {
-		var bestDay time.Time
-		any := false
+		best := 0.0
 		for _, x := range ws {
-			if day, ok := expiryDayOf(x.e, now); ok {
-				if !any || day.Before(bestDay) {
-					bestDay, any = day, true
-				}
+			if s := expiryUrgencyScore(x.e, now); s > best {
+				best = s
 			}
 		}
-		if any {
+		if best > 0 {
 			kept := make([]weighted, 0, len(ws))
+			// 并列容差 80%：score 差不到两成视为同一档（例如同属 24h、占比 0.9 vs 1.0），
+			// 让它们一起参与加权，而不是让微弱领先者吃独食。
+			threshold := best * 0.8
 			for _, x := range ws {
-				if day, ok := expiryDayOf(x.e, now); ok && day.Equal(bestDay) {
+				if expiryUrgencyScore(x.e, now) >= threshold {
 					kept = append(kept, x)
 				}
 			}
@@ -536,6 +545,46 @@ func expiryDayOf(e *entry, now time.Time) (time.Time, bool) {
 	}
 	y, m, d := e.creditsEarliestExpiry.In(time.Local).Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.Local), true
+}
+
+// expiryUrgencyScore 到期紧迫度 = 时间档位 × 金额占比；0 表示无到期压力。
+//
+// 借鉴上游 1.16.0 的三档策略（只取原理，不引入它的 ExpiryPolicy 全套）：
+//   - 档位：24h 内 ×3、72h 内 ×2、更远 ×1
+//   - 占比：窗口内到期 / 总余额，封顶 1（"剩下的钱里有多少马上就要烂掉"）
+//
+// 相乘的含义是「**急** 且 **值得救**」：
+//   - 只到期 1 分 → 占比≈0 → score≈0，不会把余额几十万的号挤出候选（这是旧实现
+//     按"最早到期日"分组时的真实隐患）；
+//   - 余额大但从不临期 → creditsExpiring=0 → score=0，不参与到期优先。
+//
+// 上游用 1.5 倍加权门槛表达同一件事（分量不够就不许插队）；这里直接用占比表达，
+// 语义更直白，也不必额外引一个魔数。
+func expiryUrgencyScore(e *entry, now time.Time) float64 {
+	if e.creditsExpiring <= 0 {
+		return 0
+	}
+	tier := 1.0
+	if e.creditsEarliestExpiry.IsZero() {
+		// 有到期压力但最早时刻未知（快照被清零）：按最紧急处理。
+		// 与原 expiryDayOf 的策略一致——宁可先把它用掉，别因缺元数据漏掉将作废的积分。
+		tier = 3
+	} else {
+		switch left := e.creditsEarliestExpiry.Sub(now); {
+		case left <= 24*time.Hour:
+			tier = 3
+		case left <= 72*time.Hour:
+			tier = 2
+		}
+	}
+	share := 1.0
+	if e.credits > 0 {
+		share = float64(e.creditsExpiring) / float64(e.credits)
+		if share > 1 {
+			share = 1
+		}
+	}
+	return tier * share
 }
 
 // routingWeightOf 在普通账号权重上叠加快过期虚拟实例数量。prefer_expiring=false
