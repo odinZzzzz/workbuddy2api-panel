@@ -22,3 +22,16 @@ func realmAwareAvailableForModel(p *pool.Pool) func(model string) []string {
 		return p.WeightedAvailableUIDsForModelRealm(bare, realm)
 	}
 }
+
+// realmAwareStickyAvailableForModel 是会话粘性**校验已有绑定**时使用的可用列表闭包：
+// realm 过滤与模型限额照旧，但**不含「在途名额占满」**（也不做快过期加权）。
+//
+// 与 realmAwareAvailableForModel 分开的原因：后者供"分配新号"用（应避开满载号），
+// 本函数供"绑定是否仍有效"用（只认持续性的不可用）。混用会让并发稍高的会话反复改绑，
+// 上游 prompt cache 前缀随之全废——这正是缓存命中率出现锯齿的机械原因。
+func realmAwareStickyAvailableForModel(p *pool.Pool) func(model string) []string {
+	return func(model string) []string {
+		realm, bare := server.ResolveModel(model)
+		return p.StickyAvailableUIDsForModelRealm(bare, realm)
+	}
+}

@@ -716,6 +716,40 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 	return dynamicModelsCache.ids
 }
 
+// stickyTakeWithWait 取会话粘性绑定的号；账号只是"在途占满"时原地退避重试，
+// 而不是立刻放弃让调用方改绑。
+//
+// 参数与返回约定：
+//   - 取到号 → (acct, pool.StickyOK)
+//   - 号真的不可用（冷却/熔断/禁用/模型限额/积分保底/已移除）→ (nil, 对应 reason)，应立即解绑
+//   - 等到超时仍是满载 → (nil, pool.StickyBusy)，本次回落普通轮换但**保留绑定**
+//
+// 为什么值得等：会话粘性的全部收益来自"上游 prompt cache 前缀不变"。一次改绑会让
+// 该会话几十万 token 的前缀作废并全量重算，代价远高于这一个请求多等几十毫秒。
+// 上限 stickyWaitBudget 内没等到就放弃本次（不阻塞用户），但绑定留着下次继续用。
+// ctx 取消（客户端断连）立即返回，不做无意义等待。
+func (h *Handler) stickyTakeWithWait(ctx context.Context, uid, model string) (*auth.Auth, string) {
+	const (
+		step       = 40 * time.Millisecond
+		stickyWait = 2 * time.Second
+	)
+	deadline := time.Now().Add(stickyWait)
+	for {
+		acct, reason := h.cfg.Pool.PickByUIDForModelReason(uid, model)
+		if acct != nil || reason != pool.StickyBusy {
+			return acct, reason
+		}
+		if !time.Now().Before(deadline) {
+			return nil, reason
+		}
+		select {
+		case <-ctx.Done():
+			return nil, reason
+		case <-time.After(step):
+		}
+	}
+}
+
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
 	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。
@@ -844,12 +878,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			stickyUID = ""
 		}
 	}
-	// fail 在轮转失败分支统一：释放租约 + 若失败号正是粘性号则解绑（下次请求重新分配）。
+	// fail 在轮转失败分支统一释放租约。**刻意不解绑会话粘性**。
+	//
+	// 为什么：8 个调用点里绝大多数是"请求侧问题"或"瞬时错误"——
+	//   内容审核拦截 / prompt 超长 / 图片格式无效 / 参数或渠道无效 / 模型权限拒绝
+	//   网络层抖动 / 上游 429 软限流 / token 刷新失败
+	// 这些要么与账号无关（换个号必然同样的结果），要么是短时状态（下一步就恢复）。
+	// 在失败处解绑会把这些瞬时事件升级成"这个会话换号"——代价是该会话在上游的
+	// prompt cache 前缀全部作废、下一轮几十万 token 全量重算。
+	//
+	// 账号级真正不可用（冷却/熔断/禁用/6004 模型限额/积分保底/号已移除）不需要在这里
+	// 处理：那些是持续状态，下一次请求进 ResolveForModel 时 validationSet 就不会包含它，
+	// 粘性判据自然发现并改绑（PickByUIDForModelReason 也会给出对应 reason 触发解绑）。
+	// 唯一必须立即解绑的是 realm 不符（配置层矛盾），在选号处单独处理。
+	//
+	// uid 参数保留是为了调用点可读性（失败的是哪个号）以及将来需要按号判定的场景。
 	fail := func(uid string) {
+		_ = uid
 		releaseHeld()
-		if stickyUID != "" && uid == stickyUID {
-			unbindSticky()
-		}
 	}
 	// ttfb 首 token 等待（仅流式有观测；非流式传 0 = 无观测，速率不扣减）。
 	// 显式入参而不是读 st.ttfb：后者在流式分支里是**调用之后**才赋值的，
@@ -981,13 +1027,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	chatMeta.TraceID = r.Header.Get("X-Trace-ID")
 
 	for i := 0; i < h.cfg.MaxRotate; i++ {
-		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
+		// 选号：粘性号优先（PickByUIDForModelReason 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
 		if stickyUID != "" {
-			acct = h.cfg.Pool.PickByUIDForModel(stickyUID, bareModel)
-			if acct == nil || (realm != "" && acct.Realm() != realm) {
-				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑，
-				// 本次回落普通轮换。
+			// 在途占满时**原地退避重取同一个号**，而不是改绑。
+			// 改绑的代价是该会话在上游的 prompt cache 前缀全部作废（几十万 token 重算）；
+			// 等待的代价只是这一个请求多几十毫秒。会话粘性的价值全在"前缀不变"上，
+			// 一遇并发就打散绑定等于把粘性关掉还多付一次换号。
+			acct, reason := h.stickyTakeWithWait(r.Context(), stickyUID, bareModel)
+			if acct == nil {
+				if reason == pool.StickyBusy {
+					// 等够了还是满载：本次回落普通轮换，但**保留绑定**——
+					// 下一个请求继续尝试同一个号，缓存前缀迟早能复用上。
+					acct = nil
+				} else {
+					// 真正的不可用（冷却/熔断/禁用/模型限额/积分保底/号已移除）→ 解绑。
+					unbindSticky()
+					acct = nil
+				}
+			} else if realm != "" && acct.Realm() != realm {
+				// realm 不符是配置层矛盾（会话绑了跨域号），这类必须改绑。
 				unbindSticky()
 				acct = nil
 			}

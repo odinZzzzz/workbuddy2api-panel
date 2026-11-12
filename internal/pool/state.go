@@ -397,20 +397,77 @@ func (p *Pool) AvailableUIDsForModel(model string) []string {
 	return uids
 }
 
+// StickyAvailableUIDsForModel 供会话粘性做「**已有绑定是否仍然有效**」的判据：
+// 口径是「账号级健康 + 该模型未被限额/保底」，**刻意不含在途名额**。
+//
+// 为什么不能复用 AvailableUIDsForModel：那边的 inFlightFull 过滤是给"分配新号"用的
+// （挑号时确实该避开满载号），但把它用在"校验绑定"上会把毫秒级的瞬时并发状态升级成
+// 持久的"绑定失效"语义——
+//
+//	会话绑定号 A → 并发 4 个请求、max_in_flight=3 → 第 4 个请求看到 A 满载
+//	→ 判定绑定失效 → 改绑到 B → B 上没有该会话的 prompt cache 前缀 → 全量 miss
+//	→ 下一轮 B 也满载 → 又改绑……命中率呈现锯齿断崖。
+//
+// 而账号真正不可用（冷却/熔断/禁用/6004 限额/积分保底）是持续状态，那时改绑是对的。
+// 粘性号的在途争用交由 PickByUIDForModel 返回 nil + handler 退避排队解决：
+// 让这一次请求多等几十毫秒，远优于作废几十万 token 的缓存前缀。
+func (p *Pool) StickyAvailableUIDsForModel(model string) []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now()
+	uids := make([]string, 0, len(p.byUID))
+	for uid, e := range p.byUID {
+		if !e.healthyForModel(now, model) {
+			continue
+		}
+		// 积分保底：触底 + 收费模型时该号确实出不了票（持续语义，不是瞬时忙），
+		// 与 PickByUIDForModel 的判据保持一致，避免"校验说有效、取号却 nil"的抖动。
+		if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
+			continue
+		}
+		uids = append(uids, uid)
+	}
+	sort.Strings(uids)
+	return uids
+}
+
 // PickByUIDForModel 同 PickByUID，但用 healthyForModel 校验：绑定号在当前模型被
 // 6004 限流时返回 nil，让调用方（handler）解绑并回落普通轮换。
 // 这是粘性能"换得动"的关键：绑定只记 uid，若只按账号级 healthy 校验，
 // 被模型级限额的号（账号整体仍健康）会被持续选中直到轮换次数耗尽。
 func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+	a, _ := p.PickByUIDForModelReason(uid, model)
+	return a
+}
+
+// 粘性取号的失败原因。handler 依此决定「解绑改号」还是「原地退避等待」：
+//   - StickyMiss       账号不在池里（被移除）→ 解绑
+//   - StickyUnhealthy  冷却/熔断/禁用/该模型 6004 限额 → 解绑（持续语义）
+//   - StickyFloor      积分保底触底且收费 → 解绑（持续语义，回血前无解）
+//   - StickyBusy       仅在途名额占满 → **不解绑**，退避后重取同一个号
+//
+// 把 StickyBusy 单列出来的原因见 StickyAvailableUIDsForModel 的注释：在途占满是
+// 毫秒级状态，拿它改绑会作废上游 prompt cache 前缀。
+const (
+	StickyOK        = ""
+	StickyMiss      = "missing"
+	StickyUnhealthy = "unhealthy"
+	StickyFloor     = "floor"
+	StickyBusy      = "inflight"
+)
+
+// PickByUIDForModelReason 同 PickByUIDForModel，但把「取不到」的原因一并返回，
+// 供会话粘性区分瞬时忙（应等待）与持续不可用（应改绑）。
+func (p *Pool) PickByUIDForModelReason(uid, model string) (*auth.Auth, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return nil
+		return nil, StickyMiss
 	}
 	now := time.Now()
 	if !e.healthyForModel(now, model) {
-		return nil
+		return nil, StickyUnhealthy
 	}
 	// 积分保底（粘性路径）：与 pick 的 floorBlocked 同判据——触底 + 收费即拦
 	// （判据含上游目录倍率兜底，realm 取账号所属域——粘性号已确定，无需外部传入）。
@@ -421,15 +478,15 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
 		log.Printf("WARN: [pool] credit floor: sticky acct=%s model=%s credits=%d < floor=%d, unbind (paid model held out)",
 			logfmt.Label(e.a.UID, e.a.Nickname), model, e.credits, p.creditFloor)
-		return nil
+		return nil, StickyFloor
 	}
 	if p.inFlightFull(e) {
-		return nil
+		return nil, StickyBusy
 	}
 	e.lastUsed = now
 	p.pickSeq++
 	e.usedSeq = p.pickSeq
-	return e.a
+	return e.a, StickyOK
 }
 
 // PickByUID 若 uid 当前 healthy 且未占满在途名额，返回其凭证（记录 lastUsed 防撞号）；

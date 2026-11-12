@@ -42,6 +42,20 @@ type Config struct {
 	// 模型级限额后对**其他模型**仍可用（issue #31 豁免），此时若只按账号级可用性
 	// 校验，会话会被钉在这个号上反复失败——正是"限额后换不动号"的观感来源。
 	AvailableForModel func(model string) []string
+
+	// StickyAvailableForModel 与 AvailableForModel 的唯一区别：**不排除在途占满的账号**。
+	// 它是会话粘性做「绑定是否仍然有效」判据时应优先使用的口径。
+	//
+	// 为什么必须分开：在途占满（inFlightFull）是毫秒级的瞬时并发状态，而「绑定失效」
+	// 是一个持续语义（账号冷却/熔断/禁用/模型限额/积分保底）。把前者当后者会让同一会话
+	// 在并发请求之间反复换号——每换一次号，上游 prompt cache 的整个前缀就作废，
+	// 下一次请求必须全量重算。实测形态：DSH 一个回合并发 4+ 请求，而 max_in_flight
+	// 只有 3，于是第 4 个请求必定把绑定打掉，命中率出现断崖式锯齿。
+	//
+	// 粘性号的在途争用改由 PickByUIDForModel 返回 nil + handler 侧退避等待解决：
+	// 宁可让这个请求等几十毫秒排到同一个号，也不要换号丢掉几十万 token 的缓存前缀。
+	// nil 时回落 AvailableForModel（行为与引入本字段前一致）。
+	StickyAvailableForModel func(model string) []string
 }
 
 // Router 会话粘性路由器。
@@ -147,18 +161,21 @@ func (r *Router) Resolve(key string) (string, bool) {
 // 可用性校验，会话会被钉在一个"对当前模型不可用"的号上反复失败。
 func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	now := time.Now()
-	available := r.availableSet(model)
+	// 校验绑定用 validationSet（不含"在途占满"），分配新号用 availableSet（含）。
+	// 混用的后果见 validationSet 注释：并发一高就把绑定打散，缓存前缀全废。
+	valid := r.validationSet(model)
 
 	// ── Fast path: RLock 快查 ──────────────────────────────
 	r.mu.RLock()
 	e, found := r.entries[key]
 	r.mu.RUnlock()
 	if found && !expired(e, now, r.cfg.TTL) {
-		if available[e.uid] {
+		if valid[e.uid] {
 			r.touch(key, e.uid, now)
 			return e.uid, true
 		}
-		// 绑定号已冷却/占满 → 失效，落入慢路径重分配。
+		// 绑定号已冷却/被模型限额（真正的"不可用"）→ 失效，落入慢路径重分配。
+		// 注意：账号只是"在途满"不在此列（validationSet 已排除该约束）。
 	}
 
 	// ── Slow path: 写锁 re-check 后分配 ────────────────────
@@ -167,7 +184,7 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 
 	// re-check：并发同 key 可能已被其他 goroutine 分配好。
 	if e2, found2 := r.entries[key]; found2 && !expired(e2, now, r.cfg.TTL) {
-		if available[e2.uid] {
+		if valid[e2.uid] {
 			r.entries[key] = entry{uid: e2.uid, lastActive: now}
 			return e2.uid, true
 		}
@@ -267,7 +284,9 @@ func (r *Router) gcOnce(now time.Time) int {
 	return len(expiredKeys)
 }
 
-// availableSet 把 AvailableForModel(model) 的有序列表转集合（快路径命中校验用）。
+// availableSet 把 AvailableForModel(model) 的有序列表转集合（**分配新号**时的候选池）。
+// 注意：它含"在途未满"约束——分配阶段确实不该挑一个满载号。
+// 但**校验已有绑定**不能用它，必须走 validationSet（见该函数注释）。
 func (r *Router) availableSet(model string) map[string]bool {
 	uids := r.availableSlice(model)
 	set := make(map[string]bool, len(uids))
@@ -275,6 +294,29 @@ func (r *Router) availableSet(model string) map[string]bool {
 		set[u] = true
 	}
 	return set
+}
+
+// validationSet 校验**已有绑定是否仍然有效**时使用的可用集。
+// 与 availableSet 的唯一差别：不含"在途占满"约束（StickyAvailableForModel 口径）。
+//
+// 这是 prompt cache 命中率的关键：把"账号忙"当成"绑定失效"会让同一会话在并发请求
+// 之间反复改绑，每次改绑都作废上游缓存的整个前缀。账号忙只该让这一个请求排队/退避，
+// 不该动绑定。未注入 StickyAvailableForModel 时回落 availableSet（行为不变）。
+func (r *Router) validationSet(model string) map[string]bool {
+	uids := r.selectionSlice(model)
+	set := make(map[string]bool, len(uids))
+	for _, u := range uids {
+		set[u] = true
+	}
+	return set
+}
+
+// selectionSlice 校验口径的可用列表：优先 StickyAvailableForModel，未注入则回落。
+func (r *Router) selectionSlice(model string) []string {
+	if r.cfg.StickyAvailableForModel != nil {
+		return r.cfg.StickyAvailableForModel(model)
+	}
+	return r.availableSlice(model)
 }
 
 // availableSlice 安全调用 AvailableForModel；未注入时回落 Available（nil 视空池）。

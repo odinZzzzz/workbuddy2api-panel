@@ -295,7 +295,11 @@ func (a *Archive) Sync() (int, error) {
 
 // fetchGroup 拉某群最近 count 条历史。
 func (a *Archive) fetchGroup(groupID int64, count int) ([]ArchiveRecord, error) {
-	payload := map[string]any{"group_id": groupID, "count": count}
+	// message_seq 必须显式给：NapCat 1.5.7（安卓 Termux 包）的 schema 里它是
+	// required，缺了直接 400 "must have required property 'message_seq'"；
+	// 新版当成可选。传 0 的语义是「从最新往前数 count 条」，两边都认，
+	// 所以统一带上，别依赖版本差异。
+	payload := map[string]any{"group_id": groupID, "count": count, "message_seq": 0}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err

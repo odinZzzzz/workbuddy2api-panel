@@ -75,6 +75,34 @@ func (p *Pool) WeightedAvailableUIDsForModelRealm(model, realm string) []string 
 	return out
 }
 
+// StickyAvailableUIDsForModelRealm 会话粘性**校验**口径的 realm 感知可用列表：
+// 与 WeightedAvailableUIDsForModelRealm 同样做 realm 过滤 + healthyForModel + 积分保底，
+// 但**不含 inFlightFull**、也不做快过期加权（校验只需集合，不需要权重）。
+//
+// 为什么必须单独一个入口：校验绑定和分配新号是两种不同判断。分配时避开满载号是对的，
+// 但校验时把"账号忙"读成"绑定失效"会让并发稍高就把会话打散到不同账号，每次打散都
+// 作废上游 prompt cache 的整个前缀。详见 Pool.StickyAvailableUIDsForModel 的注释。
+func (p *Pool) StickyAvailableUIDsForModelRealm(model, realm string) []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now()
+	uids := make([]string, 0, len(p.byUID))
+	for uid, e := range p.byUID {
+		if realm != "" && e.a.Realm() != realm {
+			continue
+		}
+		if !e.healthyForModel(now, model) {
+			continue
+		}
+		if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
+			continue
+		}
+		uids = append(uids, uid)
+	}
+	sort.Strings(uids)
+	return uids
+}
+
 // AvailableUIDsForModelRealm 同 AvailableUIDsForModel，但仅返回 Realm()==realm 的账号
 // （6004 模型豁免照常生效）。realm=="" 退化为 AvailableUIDsForModel。
 func (p *Pool) AvailableUIDsForModelRealm(model, realm string) []string {
