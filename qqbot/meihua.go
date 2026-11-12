@@ -378,7 +378,7 @@ func (b *Bridge) meihuaInterpret(ev *Event, r MeihuaResult, question string) str
 他这次问的是：%s
 %s
 
-请用龙王腔（自称本王）给一段解读：结合他最近的状态或这次问的事，说清该注意什么、往哪走。
+请用你人设里的口气给一段解读：结合他最近的状态或这次问的事，说清该注意什么、往哪走。
 要求：不超过 80 字，不编造具体事实，不复述卦象术语，不带括号动作描写。`,
 		r.ShortName(), r.Moving,
 		shortHexName(r.MutualName), shortHexName(r.ChangedName),
@@ -386,7 +386,7 @@ func (b *Bridge) meihuaInterpret(ev *Event, r MeihuaResult, question string) str
 		ask, memo)
 
 	msgs := []chatMsg{
-		{Role: "system", Content: strings.TrimSpace(b.cfg().PersonaDefaultPrompt)},
+		{Role: "system", Content: strings.TrimSpace(b.persona())},
 		{Role: "user", Content: prompt},
 	}
 	msg, err := b.doChat(msgs, nil)

@@ -34,7 +34,7 @@ func (b *Bridge) canChimeIn(recent []string, text string) bool {
 	var sb strings.Builder
 	sb.WriteString("你在一个 QQ 群里，身份是「")
 	sb.WriteString(alias)
-	sb.WriteString("」——远古龙王，自称本王，毒舌、傲娇、黏人。\n")
+	sb.WriteString("」——一条活了很多年的龙：毒舌、傲娇、黏人，说话短。\n")
 	sb.WriteString("判断当前这条消息，你**该不该插一句话**。\n\n")
 	// 房间最近消息：判断"这句话是接谁的话、聊到哪儿了"必须看前文。
 	if len(recent) > 1 {

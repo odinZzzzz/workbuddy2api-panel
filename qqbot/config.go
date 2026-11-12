@@ -82,6 +82,10 @@ type Config struct {
 
 	// PersonaDefaultPrompt 默认人格（善良热心好青年）的 system prompt。
 	PersonaDefaultPrompt string `json:"persona_default_prompt"`
+	// PersonaFile bot 自我人设的存放路径。文件存在且非空时**覆盖** PersonaDefaultPrompt，
+	// 让 bot 能通过 rewrite_self 工具改自己（名字、语气、规则都在这）。
+	// 空 = 关闭自我改写，永远用 PersonaDefaultPrompt。
+	PersonaFile string `json:"persona_file"`
 	// PersonaAltPrompt 已下线（单人格：病娇龙王；字段保留仅兼容旧配置）。
 	PersonaAltPrompt string `json:"persona_alt_prompt"`
 	// PersonaAltSeconds 已下线。
@@ -235,6 +239,7 @@ func Default() Config {
 		KkrbCacheMinutes:         10,
 		KBEnabled:                true,
 		PersonaAltSeconds:        600,
+		PersonaFile:              "data/persona.md",
 		AngerThreshold:           100,
 		AngerMildGain:            25,
 		AngerDecay:               12,

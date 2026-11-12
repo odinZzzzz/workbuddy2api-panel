@@ -203,6 +203,93 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return tc.b.AddGunsmithCode(in.Weapon, in.Code, in.Label, who)
 		})
 
+	add("run_shell", "在手机里执行 shell 命令（能装包、跑脚本、下文件）。探索新任务时用。",
+		obj(map[string]any{
+			"command":         map[string]any{"type": "string", "description": "要执行的命令，工作目录 /root/explore"},
+			"timeout_seconds": map[string]any{"type": "integer", "description": "超时秒数，默认 60，最大 120"},
+		}, "command"),
+		func(tc toolContext, args json.RawMessage) (string, error) {
+			var in struct {
+				Command string `json:"command"`
+				Timeout int    `json:"timeout_seconds"`
+			}
+			if err := json.Unmarshal(args, &in); err != nil {
+				return "", fmt.Errorf("参数解析失败: %w", err)
+			}
+			sec := in.Timeout
+			if sec <= 0 {
+				sec = 60
+			}
+			if sec > 120 {
+				sec = 120
+			}
+			return runShell(in.Command, time.Duration(sec)*time.Second)
+		})
+
+	add("web_search", "上网搜（Bing）。查方案/报错/文档时用，英文关键词命中率更高。",
+		obj(map[string]any{
+			"query": map[string]any{"type": "string", "description": "搜索词"},
+			"limit": map[string]any{"type": "integer", "description": "返回条数，默认 6，最多 6"},
+		}, "query"),
+		func(tc toolContext, args json.RawMessage) (string, error) {
+			var in struct {
+				Query string `json:"query"`
+				Limit int    `json:"limit"`
+			}
+			if err := json.Unmarshal(args, &in); err != nil {
+				return "", fmt.Errorf("参数解析失败: %w", err)
+			}
+			return searchWeb(in.Query, in.Limit)
+		})
+
+	add("remember_solution", "把试成功的方法写成卡片存进知识库，下次直接查。",
+		obj(map[string]any{
+			"name": map[string]any{"type": "string", "description": "方法名，如「抖音下载」"},
+			"body": map[string]any{"type": "string", "description": "步骤/命令/坑，写成能照着做的样子"},
+		}, "name", "body"),
+		func(tc toolContext, args json.RawMessage) (string, error) {
+			var in struct {
+				Name string `json:"name"`
+				Body string `json:"body"`
+			}
+			if err := json.Unmarshal(args, &in); err != nil {
+				return "", fmt.Errorf("参数解析失败: %w", err)
+			}
+			path, err := writeSolution(in.Name, in.Body)
+			if err != nil {
+				return "", err
+			}
+			return "已存进知识库：" + path + "（下次直接能查到）", nil
+		})
+
+	add("rewrite_self", "改自己的人设（名字/语气/脾气/规矩）。只覆盖你自己那部分，主人定的底线改不掉。",
+		obj(map[string]any{
+			"content": map[string]any{"type": "string", "description": "完整的新人设正文，整体覆盖旧的。2000 字以内。"},
+		}, "content"),
+		func(tc toolContext, args json.RawMessage) (string, error) {
+			var in struct {
+				Content string `json:"content"`
+			}
+			if err := json.Unmarshal(args, &in); err != nil {
+				return "", fmt.Errorf("参数解析失败: %w", err)
+			}
+			content := strings.TrimSpace(in.Content)
+			if content == "" {
+				return "", fmt.Errorf("新人设不能为空")
+			}
+			if n := len([]rune(content)); n > 2000 {
+				return "", fmt.Errorf("新人设太长（%d 字），压到 2000 字以内", n)
+			}
+			path := strings.TrimSpace(tc.b.cfg().PersonaFile)
+			if path == "" {
+				return "", fmt.Errorf("没开自我改写（persona_file 为空）")
+			}
+			if err := writePersona(path, content); err != nil {
+				return "", fmt.Errorf("写人设失败: %w", err)
+			}
+			return fmt.Sprintf("改完了，从下一条消息起就是这个。当前 %d 字。", len([]rune(content))), nil
+		})
+
 	add("chart_password", "把今日密码画成图片。问密码时配合 daily_password 发。",
 		obj(map[string]any{}),
 		func(tc toolContext, args json.RawMessage) (string, error) {

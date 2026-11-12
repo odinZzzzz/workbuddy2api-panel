@@ -60,7 +60,7 @@ const adminHTML = `<!DOCTYPE html>
 
   <div class="card" style="margin-top:12px">
     <h2>人设（system prompt）</h2>
-    <textarea id="persona" placeholder="龙王人设…"></textarea>
+    <textarea id="persona" placeholder="人设（可留空＝用配置里的默认人设）…"></textarea>
     <div class="grid" style="margin-top:10px">
       <div><label>模型</label><input type="text" id="model" placeholder="cn:deepseek-v4-flash"></div>
       <div><label>每号每分钟上限</label><input type="number" id="rate" min="0"></div>
