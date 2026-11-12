@@ -206,7 +206,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 	add("run_shell", "在手机里执行 shell 命令（能装包、跑脚本、下文件）。探索新任务时用。",
 		obj(map[string]any{
 			"command":         map[string]any{"type": "string", "description": "要执行的命令，工作目录 /root/explore"},
-			"timeout_seconds": map[string]any{"type": "integer", "description": "超时秒数，默认 60，最大 120"},
+			"timeout_seconds": map[string]any{"type": "integer", "description": "超时秒数，默认 20，最大 120"},
 		}, "command"),
 		func(tc toolContext, args json.RawMessage) (string, error) {
 			var in struct {
@@ -218,7 +218,7 @@ func (b *Bridge) buildTools() *toolRegistry {
 			}
 			sec := in.Timeout
 			if sec <= 0 {
-				sec = 60
+				sec = 20 // 默认压到 20s：探索要快，长任务自己显式提
 			}
 			if sec > 120 {
 				sec = 120

@@ -188,3 +188,40 @@ func TestLastToolSnippet(t *testing.T) {
 		t.Error("没有 tool 消息时应返回空串")
 	}
 }
+
+// 聊天和探索的分流：闲聊不能进工具循环（否则一句「哈哈哈」也要 90 秒），
+// 但带任务信号/链接/确定性查询词的必须给工具，否则答不出真数据。
+func TestNeedsTools(t *testing.T) {
+	// 纯闲聊 → false
+	chat := []string{
+		"在吗", "哈哈哈", "你真烦", "行吧", "哦", "晚安", "我恨啊",
+		"今天好累", "你觉得我帅吗", "cnm",
+	}
+	for _, c := range chat {
+		if needsTools(c, false) {
+			t.Errorf("闲聊不该给工具: %q", c)
+		}
+	}
+
+	// 要动手 / 查真值 → true
+	task := []string{
+		"帮我下载这个", "研究下抖音怎么下", "今天密码多少", "M700 改枪码",
+		"看看行情", "把文件压缩一下", "怎么弄这个报错", "试试 curl",
+		"https://v.douyin.com/xxx/", "www.example.com", "截屏发我",
+		"解析一下这个链接", "跑个脚本",
+	}
+	for _, c := range task {
+		if !needsTools(c, false) {
+			t.Errorf("任务句应该给工具: %q", c)
+		}
+	}
+
+	// 被 @ 就当任务
+	if !needsTools("在吗", true) {
+		t.Error("@ 了它应该给工具")
+	}
+	// 空串
+	if needsTools("   ", false) {
+		t.Error("空串不该给工具")
+	}
+}

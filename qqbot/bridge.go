@@ -575,8 +575,62 @@ func (b *Bridge) runCommand(ev *Event, key, name, cmd, arg string, atTargets []i
 	}
 }
 
+// needsTools 判断这句话「要不要动手」。
+//
+// 判据是**有没有要做的事**，不是"是不是问句"：
+//   - 「在吗」「哈哈哈」「你真烦」→ false，单次回答，秒回
+//   - 「帮我下载这个」「今天密码多少」「怎么弄」→ true，进工具循环
+//
+// 词表故意宽一点：漏判成闲聊会让本该动手的任务答不出（用户更烦），
+// 误判成探索只是慢一点，且还有 45 秒预算兜着。
+func needsTools(text string, atBot bool) bool {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return false
+	}
+	// 被 @ 了多半是指派任务
+	if atBot {
+		return true
+	}
+	// 带链接/地址几乎都要处理
+	if strings.Contains(t, "http://") || strings.Contains(t, "https://") ||
+		strings.Contains(t, "www.") {
+		return true
+	}
+	for _, kw := range []string{
+		// 动手
+		"帮我", "给我", "替我", "下载", "做个", "搞个", "弄个", "试试", "研究",
+		"写个", "跑个", "装个", "爬", "抓", "扒", "解析", "转换", "压缩", "截屏",
+		// 问怎么做的
+		"怎么弄", "怎么办", "怎么搞", "如何", "能不能帮",
+		// 记忆/偏好类（要调 remember_note / remember_trait）
+		"记住", "记一下", "记着", "别忘", "提醒", "叫我", "以后",
+		// 确定性查询（这些必须调工具拿真值）
+		"密码", "改枪码", "行情", "任务", "热榜", "表情", "配装", "战备", "市场",
+		// 技术活
+		"命令", "脚本", "接口", "报错", "文件", "目录", "端口", "日志",
+	} {
+		if strings.Contains(t, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // chat 走网关 /chat/completions（非流式），带会话历史。
 // chat 走一轮带工具的对话。userText 给模型，historyText 入历史（原话）。
+// chat 是**路由**：按意图把请求分给两条独立管线。
+//
+// 为什么要拆：之前聊天和探索挤在同一个 for 循环里，共用一套轮数/预算/prompt/日志。
+// 一句「哈哈哈」也要走完整循环，实测被拖到 90 秒；而且没法分别调优——
+// 想放宽探索深度就会把聊天也拖慢。
+//
+// 现在：
+//
+//	闲聊 → chatFast     1 次往返、20s 硬超时、不带工具（省 4k token 的 schema）
+//	探索 → exploreLoop  ≤12 轮、45s 墙钟预算、27 个工具、中途播报 + 强制收尾
+//
+// 共享的只有：buildMessages（system+历史）、记忆/kb 注入、stripVerdict、历史写入。
 func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTargets []int64, prompt string, images []string) (string, error) {
 	uid := ev.UserID
 	msgs := b.buildMessagesWithPrompt(key, uid, userText, prompt)
@@ -585,20 +639,103 @@ func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTar
 		msgs[len(msgs)-1].ImageURLs = images
 	}
 
-	var tools *toolRegistry
-	if b.cfg().ToolsEnabled {
-		tools = b.buildTools()
+	var answer string
+	var err error
+	if b.cfg().ToolsEnabled && needsTools(userText, len(atTargets) > 0) {
+		log.Printf("[qqbot] [explore] 进探索循环")
+		answer, err = b.exploreLoop(ev, msgs)
+	} else {
+		log.Printf("[qqbot] [chat] 单次往返")
+		answer, err = b.chatFast(msgs)
 	}
+	if err != nil {
+		return "", err
+	}
+
+	// ── 两条路共享的收尾 ──
+	if b.mem != nil {
+		b.mem.AddAffinity(uid, AffinityPerChat) // 聊成一轮 → 好感度 +1（封顶 100）
+	}
+	// 点评已下线（用户要求去掉）：不抽取、不入库、不写进记忆。
+	// 但模型受旧人设惯性仍可能吐出「〔点评：…〕」，这里**照旧剥离不外发**——
+	// 只留 stripVerdict 这一步，extractVerdict/SetVerdict 不再调用。
+	if stripped := stripVerdict(answer); strings.TrimSpace(stripped) != "" {
+		answer = strings.TrimSpace(stripped)
+	}
+	// 历史存**原话**：模型看到的是加工后的 userText，但下一轮它要读的是"用户当时说了什么"。
+	// 存加工后的文本会让 @ 元信息在历史里反复出现，把对话越带越偏。
+	b.appendHistory(key, historyText, answer)
+	return answer, nil
+}
+
+// chatFast 闲聊管线：一次往返，不给工具。
+//
+// 不给工具的原因：27 个工具的 schema 约 4k token，塞进每轮请求会拉高首字延迟，
+// 而闲聊根本用不上。
+//
+// 超时是硬的：闲聊就该秒回，慢到 20 秒用户已经在骂了，再等下去也没有意义。
+func (b *Bridge) chatFast(msgs []chatMsg) (string, error) {
+	timeout := time.Duration(b.cfg().ChatTimeoutSeconds) * time.Second
+	if timeout <= 0 {
+		timeout = DefaultChatTimeoutSeconds * time.Second
+	}
+	msg, err := b.doChatTimeout(msgs, nil, timeout)
+	if err != nil {
+		return "", err
+	}
+	// 闲聊轮也可能吐出 <tool_call>（模型不知道这轮没给工具，硬写一段），
+	// 归一化后当正文剥掉，别把 XML 发给用户。
+	msg = normalizeTextToolCalls(msg)
+	answer := stripTextToolCalls(strings.TrimSpace(msg.Content))
+	if answer == "" {
+		// 闲聊空了给一句人设话，别发空消息让用户以为掉线。
+		answer = "……"
+	}
+	return answer, nil
+}
+
+// exploreLoop 探索管线：带工具多轮，有墙钟预算、中途播报和强制收尾。
+//
+// msgs 会被就地追加（工具结果、播报指令），调用方不需要看到这些。
+func (b *Bridge) exploreLoop(ev *Event, msgs []chatMsg) (string, error) {
+	tools := b.buildTools()
 	rounds := b.cfg().MaxToolRounds
 	if rounds <= 0 {
-		rounds = 3
+		rounds = DefaultExploreMaxRounds
 	}
+
+	// 墙钟预算：轮数管不住耗时——12 轮 × 每轮一次模型往返（1~3s）
+	// + 每条 shell 最多 20s，实测一条消息被拖到 93 秒。按时间硬掐，
+	// 超预算立刻收尾，宁可少探索几步也不能让用户干等。
+	budget := time.Duration(b.cfg().ExploreBudgetSeconds) * time.Second
+	if budget <= 0 {
+		budget = DefaultExploreBudgetSeconds * time.Second
+	}
+	deadline := time.Now().Add(budget)
+	started := time.Now()
+
+	// 中途播报：模型第一轮常先说句「本王这就去看看」再调工具。
+	// 这句话原本只进对话历史、用户看不到，等于让人干等。先发出去，只发一次。
+	interimSent := false
 
 	answer := ""
 	// definitive 一旦为真，说明已经拿到"一次性给全"的数据（改枪码/密码/行情…），
 	// 下一轮就不再提供工具，强制模型直接成文——避免它反复调同一个工具画蛇添足。
 	definitive := false
+
 	for i := 0; i <= rounds; i++ {
+		if i > 0 && time.Now().After(deadline) {
+			log.Printf("[qqbot] [explore] 预算 %s 用尽，强制收尾（第 %d 轮）", budget, i)
+			msgs = append(msgs, chatMsg{
+				Role:    "user",
+				Content: "（时间到了，停止调工具。用现在手上的结果，一两句话给结论：试了什么、卡在哪、下一步怎么走。）",
+			})
+			if msg2, e := b.doChat(msgs, nil); e == nil {
+				answer = stripTextToolCalls(strings.TrimSpace(msg2.Content))
+			}
+			break
+		}
+
 		useTools := tools
 		if definitive {
 			useTools = nil
@@ -607,9 +744,24 @@ func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTar
 		if err != nil {
 			return "", err
 		}
+		// 模型偶尔把工具调用写成 <tool_call>…</tool_call> 塞进 content，
+		// 先归一化成标准 ToolCalls，否则那段 XML 会被当成正文发出去。
+		msg = normalizeTextToolCalls(msg)
 		if len(msg.ToolCalls) == 0 || useTools == nil {
-			answer = strings.TrimSpace(msg.Content)
+			answer = stripTextToolCalls(strings.TrimSpace(msg.Content))
 			break
+		}
+		// 模型这句「准备去做什么」+ 要调工具 → 先播报出去。
+		// 门槛：非空、没发过、已经过了 2.5 秒（太快的话两条消息挨着发很怪）。
+		if !interimSent && strings.TrimSpace(msg.Content) != "" &&
+			time.Since(started) > 2500*time.Millisecond {
+			interim := strings.TrimSpace(stripVerdict(msg.Content))
+			if interim != "" && len([]rune(interim)) <= 60 {
+				if err := b.send(ev, interim); err == nil {
+					interimSent = true
+					log.Printf("[qqbot] [explore] 中途播报 → %s", truncateRunes(interim, 40))
+				}
+			}
 		}
 		// 把模型这次的工具请求写回对话，再逐条执行并回填结果
 		msgs = append(msgs, chatMsg{Role: "assistant", Content: msg.Content, ToolCalls: msg.ToolCalls})
@@ -627,7 +779,7 @@ func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTar
 		if i == rounds {
 			// 轮数用尽：再要一次纯文本收尾。
 			// 光把 tools 置空不够——实测模型会继续说"我准备再试 XX"或者干脆空回复，
-			// 结果落到下面的 "……" 兜底，用户看到的就是哑巴。必须明确告诉它
+			// 结果落到 "……" 兜底，用户看到的就是哑巴。必须明确告诉它
 			// 「没工具了，只能用已有信息答」，它才会去总结。
 			msgs = append(msgs, chatMsg{
 				Role: "user",
@@ -635,10 +787,11 @@ func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTar
 					"用一两句说清楚：试了什么、卡在哪、下一步该怎么走。）",
 			})
 			if msg2, e := b.doChat(msgs, nil); e == nil {
-				answer = strings.TrimSpace(msg2.Content)
+				answer = stripTextToolCalls(strings.TrimSpace(msg2.Content))
 			}
 		}
 	}
+
 	if strings.TrimSpace(answer) == "" {
 		// 兜底别给 "……"：那是哑巴回复，用户完全不知道发生了什么。
 		// 有工具结果就把最后一条压成一句人话，没有就说清"试过但没成"。
@@ -648,20 +801,6 @@ func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTar
 			answer = "试了几个办法都没通，卡住了。换个问法或者告诉我从哪下手。"
 		}
 	}
-
-	// 聊成一轮 → 好感度 +1（封顶 100）
-	if b.mem != nil {
-		b.mem.AddAffinity(uid, AffinityPerChat)
-	}
-	// 点评已下线（用户要求去掉）：不抽取、不入库、不写进记忆。
-	// 但模型受旧人设惯性仍可能吐出「〔点评：…〕」，这里**照旧剥离不外发**——
-	// 只留 stripVerdict 这一步，extractVerdict/SetVerdict 不再调用。
-	if stripped := stripVerdict(answer); strings.TrimSpace(stripped) != "" {
-		answer = strings.TrimSpace(stripped)
-	}
-	// 历史存**原话**：模型看到的是加工后的 userText，但下一轮它要读的是"用户当时说了什么"。
-	// 存加工后的文本会让 @ 元信息在历史里反复出现，把对话越带越偏。
-	b.appendHistory(key, historyText, answer)
 	return answer, nil
 }
 
@@ -685,6 +824,14 @@ type chatRespMsg struct {
 
 // doChat 单次 chat/completions 调用；tools 非空时带上工具定义。
 func (b *Bridge) doChat(msgs []chatMsg, tools *toolRegistry) (chatRespMsg, error) {
+	return b.doChatTimeout(msgs, tools, time.Duration(b.cfg().TimeoutSeconds)*time.Second)
+}
+
+// doChatTimeout 同 doChat，但超时由调用方指定。
+//
+// 为什么需要：聊天管线和探索管线要各自的时限——闲聊该 20 秒内必回，
+// 探索允许更久。全局一个 TimeoutSeconds 只能取交集，两边都不合适。
+func (b *Bridge) doChatTimeout(msgs []chatMsg, tools *toolRegistry, timeout time.Duration) (chatRespMsg, error) {
 	var zero chatRespMsg
 	payload := map[string]any{
 		"model":    b.cfg().Model,
@@ -705,7 +852,10 @@ func (b *Bridge) doChat(msgs []chatMsg, tools *toolRegistry) (chatRespMsg, error
 		return zero, err
 	}
 	url := b.cfg().GatewayBase + "/chat/completions"
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(b.cfg().TimeoutSeconds)*time.Second)
+	if timeout <= 0 {
+		timeout = time.Duration(b.cfg().TimeoutSeconds) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
 	if err != nil {
@@ -871,6 +1021,13 @@ func (b *Bridge) appendHistory(key, userText, answer string) {
 
 // send 按会话类型调 OneBot API 发消息。
 func (b *Bridge) send(ev *Event, text string) error {
+	// 最后一道闸：不管哪条路径走到这里，残留的 <tool_call> 一律剥掉再发。
+	// 实测模型会把工具调用写成 XML 塞进正文，漏一次用户就看到一段代码块。
+	// 放在 send 里而不是各个调用点，是因为发送点有 5 处，改一处覆盖全部。
+	text = stripTextToolCalls(text)
+	if strings.TrimSpace(text) == "" {
+		return nil // 剥完只剩空，别发空消息
+	}
 	var action string
 	payload := map[string]any{"message": []map[string]any{
 		{"type": "text", "data": map[string]string{"text": text}},

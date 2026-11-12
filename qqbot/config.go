@@ -104,8 +104,16 @@ type Config struct {
 
 	// ToolsEnabled 是否给模型工具（自绘表情/发表情/戳一戳/查记忆/记笔记）；默认 true。
 	ToolsEnabled bool `json:"tools_enabled"`
-	// MaxToolRounds 单次对话内最多几轮工具调用（防死循环）。
+	// MaxToolRounds 探索循环最多几轮工具调用（防死循环）。
 	MaxToolRounds int `json:"max_tool_rounds"`
+
+	// ChatTimeoutSeconds 闲聊管线的硬超时（秒）。<=0 用 DefaultChatTimeoutSeconds。
+	// 和探索分开是因为两者要求相反：闲聊要快，探索要能折腾。
+	ChatTimeoutSeconds int `json:"chat_timeout_seconds"`
+
+	// ExploreBudgetSeconds 探索管线的墙钟总预算（秒）。<=0 用 DefaultExploreBudgetSeconds。
+	// 轮数管不住耗时（每轮还有一次模型往返 + shell 执行），这个才是硬上限。
+	ExploreBudgetSeconds int `json:"explore_budget_seconds"`
 
 	// ProfileEnabled 是否拉群友画像（昵称/等级/签名/号位数）；默认 true。
 	ProfileEnabled bool `json:"profile_enabled"`
@@ -213,6 +221,20 @@ type Config struct {
 }
 
 // Default 返回安全的默认值：白名单空、群里必须 @、无记忆。
+// 两条回复管线的默认参数。
+//
+// 分开定义而不是共用一个 timeout：闲聊要"快"，探索要"能折腾但有上限"，
+// 取值方向相反，合在一起只能取交集，两边都不合适。
+const (
+	// DefaultChatTimeoutSeconds 闲聊单次往返的硬超时。
+	// 实测 v4-flash 一次往返 1~3s，给 20s 是留足抖动；再久用户已经在骂了。
+	DefaultChatTimeoutSeconds = 20
+	// DefaultExploreBudgetSeconds 探索循环的墙钟总预算。
+	DefaultExploreBudgetSeconds = 45
+	// DefaultExploreMaxRounds 探索循环的轮数上限。
+	DefaultExploreMaxRounds = 12
+)
+
 func Default() Config {
 	return Config{
 		Enabled:                  false,
@@ -248,13 +270,15 @@ func Default() Config {
 		// "这设计真蠢"），一律不算攻击——宁可漏判，也不要动不动切龙王。
 		AttackKeywords: []string{"傻逼", "煞笔", "智障", "弱智", "你妈", "去死", "滚蛋", "狗东西", "人工智障", "蠢货"},
 		// 默认把思考开到当前模型的最高档（deepseek-v4-flash 支持 low/high/xhigh）。
-		ReasoningEffort: "xhigh",
-		ToolsEnabled:    true,
-		MaxToolRounds:   5,
-		ProfileEnabled:  true,
-		StickerCommand:  []string{"表情", "来个表情", "发表情"},
-		PokeBack:        true,
-		PokeReply:       "戳什么戳？手痒就跪下。",
+		ReasoningEffort:      "xhigh",
+		ToolsEnabled:         true,
+		MaxToolRounds:        DefaultExploreMaxRounds,
+		ChatTimeoutSeconds:   DefaultChatTimeoutSeconds,
+		ExploreBudgetSeconds: DefaultExploreBudgetSeconds,
+		ProfileEnabled:       true,
+		StickerCommand:       []string{"表情", "来个表情", "发表情"},
+		PokeBack:             true,
+		PokeReply:            "戳什么戳？手痒就跪下。",
 	}
 }
 
@@ -316,7 +340,13 @@ func (c *Config) normalize() {
 		c.AttackKeywords = []string{"傻逼", "煞笔", "智障", "弱智", "你妈", "去死", "滚蛋", "狗东西", "人工智障", "蠢货"}
 	}
 	if c.MaxToolRounds <= 0 {
-		c.MaxToolRounds = 5
+		c.MaxToolRounds = DefaultExploreMaxRounds
+	}
+	if c.ChatTimeoutSeconds <= 0 {
+		c.ChatTimeoutSeconds = DefaultChatTimeoutSeconds
+	}
+	if c.ExploreBudgetSeconds <= 0 {
+		c.ExploreBudgetSeconds = DefaultExploreBudgetSeconds
 	}
 	if c.StickerCommand == nil {
 		c.StickerCommand = []string{"表情", "来个表情", "发表情"}
