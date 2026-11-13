@@ -106,3 +106,57 @@ func TestStripTextToolCalls(t *testing.T) {
 		}
 	}
 }
+
+// 用户实际遇到的第二种形态：DeepSeek 的 DSML 特殊 token。
+// 结尾是 </｜｜DSML｜｜ invoke> 而不是 </tool_call>，旧正则完全匹配不到。
+func TestParseTextToolCalls_DSML(t *testing.T) {
+	raw := "<tool_call>rewrite_self\n{\"content\": \"我是一条活了很久的龙，名字叫烬。\"}</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>"
+	clean, calls := parseTextToolCalls(raw)
+	if len(calls) != 1 {
+		t.Fatalf("DSML 形态应解析出 1 个调用，got %d（clean=%q）", len(calls), clean)
+	}
+	if calls[0].Function.Name != "rewrite_self" {
+		t.Errorf("函数名不对: %s", calls[0].Function.Name)
+	}
+	if !strings.Contains(calls[0].Function.Arguments, "名字叫烬") {
+		t.Errorf("参数丢了: %s", calls[0].Function.Arguments)
+	}
+	if strings.Contains(clean, "tool_call") || strings.Contains(clean, "DSML") {
+		t.Errorf("正文里不该残留标签: %q", clean)
+	}
+}
+
+// DSML 前后还有正常文字时，文字要留着、标签要没了。
+func TestParseTextToolCalls_DSMLWithProse(t *testing.T) {
+	raw := "我想想\n<tool_call>run_shell\n{\"command\":\"ls\"}</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n好了"
+	clean, calls := parseTextToolCalls(raw)
+	if len(calls) != 1 {
+		t.Fatalf("应解析出 1 个调用，got %d", len(calls))
+	}
+	if !strings.Contains(clean, "我想想") || !strings.Contains(clean, "好了") {
+		t.Errorf("前后正文应保留，got %q", clean)
+	}
+	if strings.Contains(clean, "DSML") || strings.Contains(clean, "<") {
+		t.Errorf("标签应剥净，got %q", clean)
+	}
+}
+
+// strip 对 DSML 也要生效（这是发出去的最后一道闸）。
+func TestStripTextToolCalls_DSML(t *testing.T) {
+	raw := "<tool_call>rewrite_self\n{\"content\":\"x\"}</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>"
+	if got := stripTextToolCalls(raw); got != "" {
+		t.Errorf("DSML 块应被剥空，got %q", got)
+	}
+}
+
+// 嵌套对象 + 字符串里的花括号，括号匹配不能数错。
+func TestExtractJSONObjectNested(t *testing.T) {
+	s := `{"a":{"b":"}}"}, "c":1} tail`
+	obj, n := extractJSONObject(s)
+	if obj != `{"a":{"b":"}}"}, "c":1}` {
+		t.Errorf("嵌套解析错了: %q", obj)
+	}
+	if n <= 0 || n > len(s) {
+		t.Errorf("消耗字节数不对: %d", n)
+	}
+}

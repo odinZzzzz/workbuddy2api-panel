@@ -74,6 +74,10 @@ func main() {
 		safego.Go("qqbot archive", func() { arch.Start(interval) })
 	}
 
+	// 定时自省：没人找它的时候自己找事研究（默认每小时，100~150 轮）。
+	// 用户优先——有消息在处理就跳过这一轮，见 selfthink.go。
+	safego.Go("qqbot selfthink", func() { br.StartSelfThink() })
+
 	safego.Go("qqbot main ticker", func() {
 		<-ctx.Done()
 		if err := br.Close(); err != nil {

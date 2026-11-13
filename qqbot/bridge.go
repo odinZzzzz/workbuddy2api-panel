@@ -36,12 +36,16 @@ type Bridge struct {
 	// 之前只在日志里，出了问题只能翻文件；现在 /admin/api/state 直接能看。
 	chatFailures atomic.Int64
 	sendFailures atomic.Int64
-	mem          *Memory  // 按 QQ 号持久化的记忆（人设连续性）
-	archive      *Archive // 聊天记录归档（NapCat 只留滚动窗口，不归档就永久丢）
-	state        *adminState
-	gate         *Gate
-	botGuard     *BotGuard
-	cfgPath      string
+
+	// busy 有用户消息正在处理。自省的定时器看到它为真就跳过这一轮——
+	// 独立思考再重要也不能让用户等它。
+	busy     atomic.Bool
+	mem      *Memory  // 按 QQ 号持久化的记忆（人设连续性）
+	archive  *Archive // 聊天记录归档（NapCat 只留滚动窗口，不归档就永久丢）
+	state    *adminState
+	gate     *Gate
+	botGuard *BotGuard
+	cfgPath  string
 }
 
 type chatMsg struct {
@@ -632,6 +636,9 @@ func needsTools(text string, atBot bool) bool {
 //
 // 共享的只有：buildMessages（system+历史）、记忆/kb 注入、stripVerdict、历史写入。
 func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTargets []int64, prompt string, images []string) (string, error) {
+	b.busy.Store(true)
+	defer b.busy.Store(false)
+
 	uid := ev.UserID
 	msgs := b.buildMessagesWithPrompt(key, uid, userText, prompt)
 	if len(images) > 0 && len(msgs) > 0 {
@@ -668,6 +675,88 @@ func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTar
 	return answer, nil
 }
 
+// wrapUpAnswer 收尾：明确告诉模型「不许再调工具，只用已有结果答」。
+//
+// 光把 tools 置空不够——实测模型会继续说"我准备再试 XX"或者干脆空回复。
+// 必须显式下指令，它才会去总结。
+func (b *Bridge) wrapUpAnswer(msgs []chatMsg, why string) string {
+	msgs = append(msgs, chatMsg{
+		Role: "user",
+		Content: "（" + why + "，停止调工具。用现在手上的结果，一两句话说清楚：" +
+			"试了什么、卡在哪、下一步该怎么走。）",
+	})
+	msg, err := b.doChat(msgs, nil)
+	if err != nil {
+		return ""
+	}
+	return stripTextToolCalls(strings.TrimSpace(msg.Content))
+}
+
+// shouldKeepExploring 软上限到了之后问一次：还有没有**明确值得做的下一步**。
+//
+// 这是"20 轮不硬掐、最高 100 轮"的开关。判据卡得很死——
+// 必须有具体目标（知道下一步调什么工具、查什么）才算继续；
+// 「再试一次」「换个姿势试试」这种没有信息量的坚持一律判停。
+// 宁可早停（用户拿到一个诚实结论），也不要为了轮数而轮数。
+func (b *Bridge) shouldKeepExploring(msgs []chatMsg, round int) bool {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "你正在处理一个任务，已经调了 %d 轮工具。\n\n最近几步的实际进展：\n", round)
+	n := 0
+	for i := len(msgs) - 1; i >= 0 && n < 5; i-- {
+		if msgs[i].Role != "tool" {
+			continue
+		}
+		t := strings.TrimSpace(msgs[i].Content)
+		if t == "" {
+			continue
+		}
+		t = strings.Join(strings.Fields(strings.ReplaceAll(t, "\n", " ")), " ")
+		sb.WriteString("- ")
+		sb.WriteString(truncateRunes(t, 160))
+		sb.WriteString("\n")
+		n++
+	}
+	sb.WriteString(`
+还有没有**值得做的事**？
+- 有具体目标：知道下一个要调哪个工具、要查什么 → 回「继续」
+- 有**新方向**也算：前面这条路堵死了，但你想得到另一条完全不同的路子
+  （换个数据源、换个接口、从客户端/缓存/录屏绕、改问法）→ 回「继续」
+- 没有：只是在同一个办法上换参数重试、或者用户问的其实已经有答案了 → 回「停」
+
+判「停」的唯一标准是**没有新信息可拿**，不是"没把握"。
+没把握但方向是新的，就该继续试。只回两个字：继续 或 停`)
+
+	msg, err := b.doChat([]chatMsg{{Role: "user", Content: sb.String()}}, nil)
+	if err != nil {
+		log.Printf("[qqbot] [explore] 续期判定失败，按停处理: %v", err)
+		return false
+	}
+	ans := strings.TrimSpace(msg.Content)
+	keep := parseKeepGoing(ans)
+	log.Printf("[qqbot] [explore] 第 %d 轮续期判定 → %v（原文 %q）", round, keep, truncateRunes(ans, 16))
+	return keep
+}
+
+// parseKeepGoing 解析续期判定。先否后是——「没有」里含「有」，
+// 「不想继续」里含「继续」，顺序反了会全判成继续。
+func parseKeepGoing(ans string) bool {
+	head := strings.ToLower(truncateRunes(strings.TrimSpace(ans), 8))
+	if head == "" {
+		return false
+	}
+	for _, no := range []string{"停", "不", "没", "否", "别", "stop", "no"} {
+		if strings.Contains(head, no) {
+			return false
+		}
+	}
+	for _, yes := range []string{"继续", "是", "有", "可以", "yes", "go", "continue"} {
+		if strings.Contains(head, yes) {
+			return true
+		}
+	}
+	return false
+}
+
 // chatFast 闲聊管线：一次往返，不给工具。
 //
 // 不给工具的原因：27 个工具的 schema 约 4k token，塞进每轮请求会拉高首字延迟，
@@ -697,21 +786,70 @@ func (b *Bridge) chatFast(msgs []chatMsg) (string, error) {
 // exploreLoop 探索管线：带工具多轮，有墙钟预算、中途播报和强制收尾。
 //
 // msgs 会被就地追加（工具结果、播报指令），调用方不需要看到这些。
+// exploreLimits 一次探索的硬参数。用户触发的用配置默认值，
+// 自省触发的时候放宽（没人等它，可以真的研究到底）。
+type exploreLimits struct {
+	soft, hard                                     int
+	budgetSec, extendSec, maxExtendSec, maxExtends int
+	// silent 为真时不发中途播报。自省没人看，播报只会往空会话里丢消息。
+	silent bool
+}
+
+// exploreLoop 用户直接触发的探索：一切按配置来。
 func (b *Bridge) exploreLoop(ev *Event, msgs []chatMsg) (string, error) {
+	cfg := b.cfg()
+	return b.exploreLoopWith(ev, msgs, exploreLimits{
+		soft:         cfg.ExploreSoftRounds,
+		hard:         cfg.MaxToolRounds,
+		budgetSec:    cfg.ExploreBudgetSeconds,
+		extendSec:    cfg.ExploreExtendSeconds,
+		maxExtendSec: cfg.ExploreMaxExtendSeconds,
+		maxExtends:   cfg.ExploreMaxExtends,
+	})
+}
+
+// exploreLoopWith 按给定限制跑探索循环。
+func (b *Bridge) exploreLoopWith(ev *Event, msgs []chatMsg, lim exploreLimits) (string, error) {
 	tools := b.buildTools()
-	rounds := b.cfg().MaxToolRounds
-	if rounds <= 0 {
-		rounds = DefaultExploreMaxRounds
+
+	// 三段式上限：软上限(20) → 续期判定 → 硬顶(100)。
+	//
+	// 为什么不直接给 100：绝大多数任务 3~8 轮就结束了，一口气给 100 只会放大
+	// 「反复试同类办法」的浪费。软上限到点先问一句「还有没有明确值得做的下一步」，
+	// 只有它说得出**具体要调什么工具、查什么**才续期。
+	soft := lim.soft
+	if soft <= 0 {
+		soft = DefaultExploreSoftRounds
+	}
+	hard := lim.hard
+	if hard <= 0 {
+		hard = DefaultExploreMaxRounds
+	}
+	if hard < soft {
+		hard = soft
+	}
+	extendSec := lim.extendSec
+	if extendSec <= 0 {
+		extendSec = DefaultExploreExtendSeconds
+	}
+	maxExtendSec := lim.maxExtendSec
+	if maxExtendSec <= 0 {
+		maxExtendSec = DefaultExploreMaxExtendSeconds
+	}
+	maxExtends := lim.maxExtends
+	if maxExtends <= 0 {
+		maxExtends = DefaultExploreMaxExtends
 	}
 
-	// 墙钟预算：轮数管不住耗时——12 轮 × 每轮一次模型往返（1~3s）
-	// + 每条 shell 最多 20s，实测一条消息被拖到 93 秒。按时间硬掐，
-	// 超预算立刻收尾，宁可少探索几步也不能让用户干等。
-	budget := time.Duration(b.cfg().ExploreBudgetSeconds) * time.Second
-	if budget <= 0 {
-		budget = DefaultExploreBudgetSeconds * time.Second
+	// 墙钟预算：轮数管不住耗时——每轮还有一次模型往返（1~3s）+ shell 最多 20s。
+	// 这个只管"首段"，续期时单独追加并受 maxExtendSec 封顶。
+	budgetSec := lim.budgetSec
+	if budgetSec <= 0 {
+		budgetSec = DefaultExploreBudgetSeconds
 	}
-	deadline := time.Now().Add(budget)
+	rounds := soft
+	deadline := time.Now().Add(time.Duration(budgetSec) * time.Second)
+	extends := 0
 	started := time.Now()
 
 	// 中途播报：模型第一轮常先说句「本王这就去看看」再调工具。
@@ -723,17 +861,38 @@ func (b *Bridge) exploreLoop(ev *Event, msgs []chatMsg) (string, error) {
 	// 下一轮就不再提供工具，强制模型直接成文——避免它反复调同一个工具画蛇添足。
 	definitive := false
 
-	for i := 0; i <= rounds; i++ {
-		if i > 0 && time.Now().After(deadline) {
-			log.Printf("[qqbot] [explore] 预算 %s 用尽，强制收尾（第 %d 轮）", budget, i)
-			msgs = append(msgs, chatMsg{
-				Role:    "user",
-				Content: "（时间到了，停止调工具。用现在手上的结果，一两句话给结论：试了什么、卡在哪、下一步怎么走。）",
-			})
-			if msg2, e := b.doChat(msgs, nil); e == nil {
-				answer = stripTextToolCalls(strings.TrimSpace(msg2.Content))
+	for i := 0; ; i++ {
+		// ── 检查点：轮数到 或 时间到 ──
+		if i >= rounds || time.Now().After(deadline) {
+			// 已经没余量了（到硬顶 或 续期用完）→ 收尾，不再判定
+			if rounds >= hard || extends >= maxExtends {
+				why := fmt.Sprintf("到上限（%d 轮 / 续期 %d 次）", rounds, extends)
+				log.Printf("[qqbot] [explore] %s，收尾", why)
+				answer = b.wrapUpAnswer(msgs, why)
+				break
 			}
-			break
+			// 还有余量 → 问一次「还有没有明确值得做的下一步」
+			if !b.shouldKeepExploring(msgs, i) {
+				log.Printf("[qqbot] [explore] 第 %d 轮判定无继续意义，收尾", i)
+				answer = b.wrapUpAnswer(msgs, "判定没有继续的意义")
+				break
+			}
+			extends++
+			rounds += soft
+			if rounds > hard {
+				rounds = hard
+			}
+			// 时间预算同步续，但总时长受 maxExtendSec 封顶，且至少给 10s
+			nextDelay := time.Duration(extendSec) * time.Second
+			if used := time.Since(started); used+nextDelay > time.Duration(maxExtendSec)*time.Second {
+				nextDelay = time.Duration(maxExtendSec)*time.Second - used
+			}
+			if nextDelay < 10*time.Second {
+				nextDelay = 10 * time.Second
+			}
+			deadline = time.Now().Add(nextDelay)
+			log.Printf("[qqbot] [explore] 续期 #%d → 轮数上限 %d，追加 %s",
+				extends, rounds, nextDelay.Round(time.Second))
 		}
 
 		useTools := tools
@@ -753,7 +912,7 @@ func (b *Bridge) exploreLoop(ev *Event, msgs []chatMsg) (string, error) {
 		}
 		// 模型这句「准备去做什么」+ 要调工具 → 先播报出去。
 		// 门槛：非空、没发过、已经过了 2.5 秒（太快的话两条消息挨着发很怪）。
-		if !interimSent && strings.TrimSpace(msg.Content) != "" &&
+		if !lim.silent && !interimSent && strings.TrimSpace(msg.Content) != "" &&
 			time.Since(started) > 2500*time.Millisecond {
 			interim := strings.TrimSpace(stripVerdict(msg.Content))
 			if interim != "" && len([]rune(interim)) <= 60 {
@@ -774,20 +933,6 @@ func (b *Bridge) exploreLoop(ev *Event, msgs []chatMsg) (string, error) {
 			msgs = append(msgs, chatMsg{Role: "tool", Content: res, ToolCallID: call.ID})
 			if definitiveTools[call.Function.Name] && e == nil {
 				definitive = true
-			}
-		}
-		if i == rounds {
-			// 轮数用尽：再要一次纯文本收尾。
-			// 光把 tools 置空不够——实测模型会继续说"我准备再试 XX"或者干脆空回复，
-			// 结果落到 "……" 兜底，用户看到的就是哑巴。必须明确告诉它
-			// 「没工具了，只能用已有信息答」，它才会去总结。
-			msgs = append(msgs, chatMsg{
-				Role: "user",
-				Content: "（工具次数用完了。现在只能用上面已经拿到的结果回答，不许再说你要调工具。" +
-					"用一两句说清楚：试了什么、卡在哪、下一步该怎么走。）",
-			})
-			if msg2, e := b.doChat(msgs, nil); e == nil {
-				answer = stripTextToolCalls(strings.TrimSpace(msg2.Content))
 			}
 		}
 	}

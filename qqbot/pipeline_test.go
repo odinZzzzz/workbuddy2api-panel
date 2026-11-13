@@ -19,7 +19,7 @@ import (
 //   - 各自读各自的超时配置
 
 // captureGateway 起一个假网关，记录每次请求体。
-func captureGateway(t *testing.T, reply func(round int) string) (*httptest.Server, func() []map[string]any) {
+func captureGateway(t *testing.T, reply func(round int, body map[string]any) string) (*httptest.Server, func() []map[string]any) {
 	t.Helper()
 	var mu sync.Mutex
 	var bodies []map[string]any
@@ -34,7 +34,7 @@ func captureGateway(t *testing.T, reply func(round int) string) (*httptest.Serve
 		cur := round
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, reply(cur))
+		_, _ = io.WriteString(w, reply(cur, m))
 	}))
 	return srv, func() []map[string]any {
 		mu.Lock()
@@ -45,7 +45,7 @@ func captureGateway(t *testing.T, reply func(round int) string) (*httptest.Serve
 
 // 闲聊：一次调用、不带 tools、正文直接返回。
 func TestChatFast_NoToolsSingleCall(t *testing.T) {
-	srv, bodies := captureGateway(t, func(int) string {
+	srv, bodies := captureGateway(t, func(_ int, _ map[string]any) string {
 		return `{"choices":[{"message":{"content":"在 本王一直都在。"}}]}`
 	})
 	defer srv.Close()
@@ -77,7 +77,7 @@ func TestChatFast_NoToolsSingleCall(t *testing.T) {
 
 // 探索：带 tools、且工具执行后会有第二轮。
 func TestExploreLoop_HasToolsMultiRound(t *testing.T) {
-	srv, bodies := captureGateway(t, func(round int) string {
+	srv, bodies := captureGateway(t, func(round int, _ map[string]any) string {
 		if round == 1 {
 			return `{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"recall_user","arguments":"{}"}}]}}]}`
 		}
@@ -133,7 +133,7 @@ func TestPipelineTimeoutsIndependent(t *testing.T) {
 
 // 探索预算到点必须收尾，不能一直卡着。
 func TestExploreLoopBudgetForcesWrapUp(t *testing.T) {
-	srv, bodies := captureGateway(t, func(round int) string {
+	srv, bodies := captureGateway(t, func(round int, _ map[string]any) string {
 		// 永远要调工具，逼它撞预算
 		return `{"choices":[{"message":{"content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"recall_user","arguments":"{}"}}]}}]}`
 	})

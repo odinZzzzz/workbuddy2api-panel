@@ -111,9 +111,34 @@ type Config struct {
 	// 和探索分开是因为两者要求相反：闲聊要快，探索要能折腾。
 	ChatTimeoutSeconds int `json:"chat_timeout_seconds"`
 
-	// ExploreBudgetSeconds 探索管线的墙钟总预算（秒）。<=0 用 DefaultExploreBudgetSeconds。
+	// ExploreBudgetSeconds 探索**首段**的时间预算（秒）。<=0 用 DefaultExploreBudgetSeconds。
 	// 轮数管不住耗时（每轮还有一次模型往返 + shell 执行），这个才是硬上限。
 	ExploreBudgetSeconds int `json:"explore_budget_seconds"`
+
+	// ExploreSoftRounds 软上限轮数。跑到这里问一次「还要不要继续」，不硬掐。
+	ExploreSoftRounds int `json:"explore_soft_rounds"`
+
+	// ExploreExtendSeconds 每次判定「继续」追加的秒数。
+	ExploreExtendSeconds int `json:"explore_extend_seconds"`
+
+	// ExploreMaxExtendSeconds 续期后允许的总时长天花板（秒）。
+	ExploreMaxExtendSeconds int `json:"explore_max_extend_seconds"`
+
+	// ExploreMaxExtends 最多续期几次。
+	ExploreMaxExtends int `json:"explore_max_extends"`
+
+	// SelfThinkEnabled 是否开启「定时自省」：没人找它时自己找事研究。
+	SelfThinkEnabled bool `json:"self_think_enabled"`
+
+	// SelfThinkIntervalMinutes 自省间隔（分钟）。用户要的是每小时一次。
+	SelfThinkIntervalMinutes int `json:"self_think_interval_minutes"`
+
+	// SelfThinkRounds 单次自省的轮数硬顶（100~150）。比用户触发宽松得多——
+	// 没人等它，可以真的把一个题目挖到底。
+	SelfThinkRounds int `json:"self_think_rounds"`
+
+	// SelfThinkBudgetSeconds 单次自省的时间预算。
+	SelfThinkBudgetSeconds int `json:"self_think_budget_seconds"`
 
 	// ProfileEnabled 是否拉群友画像（昵称/等级/签名/号位数）；默认 true。
 	ProfileEnabled bool `json:"profile_enabled"`
@@ -229,10 +254,36 @@ const (
 	// DefaultChatTimeoutSeconds 闲聊单次往返的硬超时。
 	// 实测 v4-flash 一次往返 1~3s，给 20s 是留足抖动；再久用户已经在骂了。
 	DefaultChatTimeoutSeconds = 20
-	// DefaultExploreBudgetSeconds 探索循环的墙钟总预算。
+
+	// DefaultExploreSoftRounds 探索的**软上限**：跑到这里不硬掐，
+	// 而是问一次模型「还有没有明确值得做的下一步」，有就续。
+	// 为什么不直接给 100：大部分任务是 3~8 轮就结束的，硬给 100 只是放大了
+	// "模型反复试同类办法"的浪费。20 轮足够覆盖真实的探索，超出的必须有理由。
+	DefaultExploreSoftRounds = 20
+
+	// DefaultExploreMaxRounds 硬顶。软上限 + 4 次续期 × 20 轮 = 100。
+	DefaultExploreMaxRounds = 100
+
+	// DefaultExploreBudgetSeconds 首次给的时间预算。和轮数一起构成软上限。
 	DefaultExploreBudgetSeconds = 45
-	// DefaultExploreMaxRounds 探索循环的轮数上限。
-	DefaultExploreMaxRounds = 12
+
+	// DefaultExploreExtendSeconds 每次续期追加的时间。
+	DefaultExploreExtendSeconds = 90
+
+	// DefaultExploreMaxExtendSeconds 续期后的总时间天花板（5 分钟）。
+	// 再久就不是"探索"了，是把手机当算力池刷。
+	DefaultExploreMaxExtendSeconds = 300
+
+	// DefaultExploreMaxExtends 最多续期几次。到顶就收尾，不再判定。
+	DefaultExploreMaxExtends = 4
+
+	// DefaultSelfThinkIntervalMinutes 自省间隔：每小时一次。
+	DefaultSelfThinkIntervalMinutes = 60
+	// DefaultSelfThinkRounds 单次自省轮数硬顶。
+	DefaultSelfThinkRounds = 150
+	// DefaultSelfThinkBudgetSeconds 单次自省时间预算（15 分钟）。
+	// 150 轮 × 每轮 1~3s 的模型往返差不多就是这个量级。
+	DefaultSelfThinkBudgetSeconds = 900
 )
 
 func Default() Config {
@@ -270,15 +321,23 @@ func Default() Config {
 		// "这设计真蠢"），一律不算攻击——宁可漏判，也不要动不动切龙王。
 		AttackKeywords: []string{"傻逼", "煞笔", "智障", "弱智", "你妈", "去死", "滚蛋", "狗东西", "人工智障", "蠢货"},
 		// 默认把思考开到当前模型的最高档（deepseek-v4-flash 支持 low/high/xhigh）。
-		ReasoningEffort:      "xhigh",
-		ToolsEnabled:         true,
-		MaxToolRounds:        DefaultExploreMaxRounds,
-		ChatTimeoutSeconds:   DefaultChatTimeoutSeconds,
-		ExploreBudgetSeconds: DefaultExploreBudgetSeconds,
-		ProfileEnabled:       true,
-		StickerCommand:       []string{"表情", "来个表情", "发表情"},
-		PokeBack:             true,
-		PokeReply:            "戳什么戳？手痒就跪下。",
+		ReasoningEffort:          "xhigh",
+		ToolsEnabled:             true,
+		MaxToolRounds:            DefaultExploreMaxRounds,
+		ChatTimeoutSeconds:       DefaultChatTimeoutSeconds,
+		ExploreBudgetSeconds:     DefaultExploreBudgetSeconds,
+		ExploreSoftRounds:        DefaultExploreSoftRounds,
+		ExploreExtendSeconds:     DefaultExploreExtendSeconds,
+		ExploreMaxExtendSeconds:  DefaultExploreMaxExtendSeconds,
+		ExploreMaxExtends:        DefaultExploreMaxExtends,
+		SelfThinkEnabled:         true,
+		SelfThinkIntervalMinutes: DefaultSelfThinkIntervalMinutes,
+		SelfThinkRounds:          DefaultSelfThinkRounds,
+		SelfThinkBudgetSeconds:   DefaultSelfThinkBudgetSeconds,
+		ProfileEnabled:           true,
+		StickerCommand:           []string{"表情", "来个表情", "发表情"},
+		PokeBack:                 true,
+		PokeReply:                "戳什么戳？手痒就跪下。",
 	}
 }
 
@@ -347,6 +406,27 @@ func (c *Config) normalize() {
 	}
 	if c.ExploreBudgetSeconds <= 0 {
 		c.ExploreBudgetSeconds = DefaultExploreBudgetSeconds
+	}
+	if c.ExploreSoftRounds <= 0 {
+		c.ExploreSoftRounds = DefaultExploreSoftRounds
+	}
+	if c.ExploreExtendSeconds <= 0 {
+		c.ExploreExtendSeconds = DefaultExploreExtendSeconds
+	}
+	if c.ExploreMaxExtendSeconds <= 0 {
+		c.ExploreMaxExtendSeconds = DefaultExploreMaxExtendSeconds
+	}
+	if c.ExploreMaxExtends <= 0 {
+		c.ExploreMaxExtends = DefaultExploreMaxExtends
+	}
+	if c.SelfThinkIntervalMinutes <= 0 {
+		c.SelfThinkIntervalMinutes = DefaultSelfThinkIntervalMinutes
+	}
+	if c.SelfThinkRounds <= 0 {
+		c.SelfThinkRounds = DefaultSelfThinkRounds
+	}
+	if c.SelfThinkBudgetSeconds <= 0 {
+		c.SelfThinkBudgetSeconds = DefaultSelfThinkBudgetSeconds
 	}
 	if c.StickerCommand == nil {
 		c.StickerCommand = []string{"表情", "来个表情", "发表情"}
