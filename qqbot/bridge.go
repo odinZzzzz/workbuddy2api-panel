@@ -46,6 +46,19 @@ type Bridge struct {
 	gate     *Gate
 	botGuard *BotGuard
 	cfgPath  string
+
+	// dyn Cordis 插件宿主连接。空 host = 未启用，动态工具不会挂进工具表。
+	dyn *DynamicTools
+
+	// agenda / trace：AgentLoop 的 ΔState 出口。断点续做 + 每轮至少一条痕迹。
+	// 见 LOOP_DESIGN.md §5/§6；两者都是旁路落盘，失败绝不挡主链路。
+	agenda *Agenda
+	trace  *Trace
+	// 两条独立队列：loopQ 用户 worker / loQ 自省 worker，互不阻塞。
+	// nil = 未启用（沿用逐消息 safeGo 的旧路径）；P2 起由 StartLoop 同时填充。
+	loopQ          chan loopSignal
+	loQ            chan loopSignal
+	reflectPending bool // b.mu 保护：低优先任务等待和执行期间最多一个
 }
 
 type chatMsg struct {
@@ -104,6 +117,18 @@ func New(cfg Config) *Bridge {
 		state:    &adminState{startedAt: time.Now()},
 		gate:     NewGate(),
 		botGuard: NewBotGuard(),
+		dyn:      NewDynamicTools(cfg.CordisHost),
+		agenda:   OpenAgenda(agendaPath(cfg)),
+		trace:    OpenTrace(tracePath(cfg)),
+	}
+	// 单次动态工具等待上限：默认 30 秒；要让 bot 把任务转交 PC 的 DSH
+	// 跑完整 agent 回合（20~120 秒），在 qqbot.json 里把 cordis_invoke_timeout_seconds 调大。
+	br.dyn.SetInvokeTimeout(cfg.CordisInvokeTimeoutSeconds) // 只有两个数据文件都显式配了才落盘。生产配置里二者都指向 data/；
+	// 测试辅助通常把 MemoryFile 清空、ArchivePath 指临时目录，此时降级成纯内存，
+	// 避免 agenda/trace 往真实工作目录 data/ 里写脏文件（ΔState 本身仍可观测）。
+	if cfg.MemoryFile == "" || cfg.ArchivePath == "" {
+		br.agenda = OpenAgenda("")
+		br.trace = OpenTrace("")
 	}
 	br.cfgPtr.Store(&cp)
 	return br
@@ -436,7 +461,23 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	safeGo("reply", func() { b.reply(&ev, key, name, text, rawText, atTargets, prompt, visionURLs) })
+	if ans, ok := selfStatusReply(rawText); ok {
+		b.state.note(RecentEvent{Time: time.Now(), Type: ev.MessageType, Group: ev.GroupID,
+			User: ev.UserID, Nick: name, Runes: len([]rune(text)), Action: "self_status"})
+		safeGo("self-status", func() {
+			if err := b.send(&ev, ans); err != nil {
+				b.sendFailures.Add(1)
+				log.Printf("[qqbot] self-status send failed: %v", err)
+				return
+			}
+			// 和 reply() 同一格式：排查「到底回没回」时三条直答也留痕。
+			log.Printf("[qqbot] reply → %s: %s", key, truncateRunes(ans, 400))
+		})
+		return
+	}
+	// 用户 worker 只服务用户消息，自省在独立 worker，互不阻塞。
+	// enqueueUser 在 loop 未启动时自动回退到旧的 safeGo("reply") 路径（测试/降级）。
+	b.enqueueUser(replySignal(&ev, key, name, text, rawText, atTargets, prompt, visionURLs))
 }
 
 // allow 令牌桶限速：每用户每分钟 RatePerMinute 次（0 = 不限）。
@@ -477,7 +518,8 @@ func (b *Bridge) allow(userID int64) bool {
 	return true
 }
 
-// reply 调网关拿回复并发出。
+const fallbackReplyText = "刚才网有点卡，本王没接上话，等下再喊我。"
+
 // reply 生成并发送回复。
 //
 // text 是给模型看的（可能带 @ 元信息），historyText 是入历史的用户原话——
@@ -485,11 +527,13 @@ func (b *Bridge) allow(userID int64) bool {
 func (b *Bridge) reply(ev *Event, key, name, text, historyText string, atTargets []int64, prompt string, images []string) {
 	// 生成开始时间：发送前二次分析拿它当基准，判断这期间有没有新消息。
 	startedAt := time.Now()
+	fallback := false
 	answer, err := b.chat(key, ev, text, historyText, atTargets, prompt, images)
 	if err != nil {
 		b.chatFailures.Add(1)
 		log.Printf("[qqbot] chat failed key=%s user=%s: %v", key, name, err)
-		answer = "（模型暂时不可用，稍后再试）"
+		answer = fallbackReplyText
+		fallback = true
 	}
 	answer = stripStageDirections(answer)
 	answer = stripMarkdown(answer)
@@ -500,19 +544,23 @@ func (b *Bridge) reply(ev *Event, key, name, text, historyText string, atTargets
 		answer = truncateRunes(answer, b.cfg().MaxReplyRunes)
 	}
 	if strings.TrimSpace(answer) == "" {
-		return
+		answer = fallbackReplyText
+		fallback = true
 	}
 	// 日志截断放宽到 400：120 太短，长回复（赛季任务/改枪码）在日志里看不出是否完整，
 	// 排查"发出去没/截断没"时反而要重启改代码。400 足够看清结构又不至于刷屏。
 	// 发送前二次分析：生成要几秒到十几秒，这期间群里可能已经抢答/改口/换话题。
 	// 只在确有新消息时才问（安静时零成本）；含分享码的回复由 stillFits 内部跳过。
-	if fresh := b.gate.MessagesSince(chatKey(ev, false), startedAt); len(fresh) > 0 {
-		if !b.stillFits(answer, fresh) {
-			b.state.note(RecentEvent{Time: time.Now(), Type: ev.MessageType, Group: ev.GroupID,
-				User: ev.UserID, Nick: name, Runes: len([]rune(answer)), Action: "recheck_dropped"})
-			log.Printf("[qqbot] 回复已不合时宜，丢弃（生成期间 %d 条新消息）: %s",
-				len(fresh), truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 120))
-			return
+	if !fallback {
+		if fresh := b.gate.MessagesSince(chatKey(ev, false), startedAt); len(fresh) > 0 {
+			if !b.stillFits(answer, fresh) {
+				b.state.note(RecentEvent{Time: time.Now(), Type: ev.MessageType, Group: ev.GroupID,
+					User: ev.UserID, Nick: name, Runes: len([]rune(answer)), Action: "recheck_dropped"})
+				b.trace.Write(TraceDropped, key, ev.UserID, "recheck_dropped", answer, nil)
+				log.Printf("[qqbot] 回复已不合时宜，丢弃（生成期间 %d 条新消息）: %s",
+					len(fresh), truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 120))
+				return
+			}
 		}
 	}
 	log.Printf("[qqbot] reply → %s: %s", key, truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 400))
@@ -604,7 +652,18 @@ func needsTools(text string, atBot bool) bool {
 	for _, kw := range []string{
 		// 动手
 		"帮我", "给我", "替我", "下载", "做个", "搞个", "弄个", "试试", "研究",
-		"写个", "跑个", "装个", "爬", "抓", "扒", "解析", "转换", "压缩", "截屏",
+		"写个", "写一个", "自己写", "跑个", "装个", "装上", "装到", "爬", "抓", "扒", "解析", "转换", "压缩", "截屏",
+		// 手机 / MIUI app 交互（plugin__mui-phone__*）：漏判模型就看不到工具表，
+		// 会自己编「得有人从外面掀壳」。词表放宽，误判只是多花一点探索预算。
+		"打开", "点开", "点一下", "点下", "切到", "切回", "滑一下", "滑到", "长按",
+		"屏幕", "锁屏", "解锁", "亮屏", "息屏", "前台", "后台", "控件", "界面",
+		"手机", "桌面", "app", "应用", "安装包", "卸载", "启动", "关掉", "杀掉",
+		"通知", "短信", "相册", "相机", "设置页", "输入法", "返回键", "主页键",
+		// 自进化：插件引擎（漏这些词模型就永远看不到 deepseek_code/plugin_write）
+		"插件", "工具", "热加载", "重载", "重启", "重启自己", "加个能力",
+		// 转交 PC 的 DSH（plugin__dsh-call__*）：漏判模型就看不到这个工具，
+		// 会自己答「我碰不到你电脑」。宁可多判一次探索。
+		"dsh", "DSH", "harness", "Harness", "电脑上", "PC上", "PC 上", "本机",
 		// 问怎么做的
 		"怎么弄", "怎么办", "怎么搞", "如何", "能不能帮",
 		// 记忆/偏好类（要调 remember_note / remember_trait）
@@ -654,6 +713,13 @@ func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTar
 	} else {
 		log.Printf("[qqbot] [chat] 单次往返")
 		answer, err = b.chatFast(msgs)
+		// P0 漏判升级：FAST 轮没给工具，模型却硬写 <tool_call>/DSML 想动手。
+		// 关键词表漏判时代价极高（模型看不到工具 → 正文被剥空 → 「……」），
+		// 这里用同一份 msgs 重跑 EXPLORE，常态零额外成本，只有异常时多跑一次。
+		if err == nil && answer == errFastWantsTools && b.cfg().ToolsEnabled {
+			log.Printf("[qqbot] [loop] FAST 轮吐工具调用 → 升级 EXPLORE 重跑")
+			answer, err = b.exploreLoop(ev, msgs)
+		}
 	}
 	if err != nil {
 		return "", err
@@ -673,6 +739,39 @@ func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTar
 	// 存加工后的文本会让 @ 元信息在历史里反复出现，把对话越带越偏。
 	b.appendHistory(key, historyText, answer)
 	return answer, nil
+}
+
+// noteWrapUp 撞上限/判定停时的 ΔState：留痕 + 写断点。
+// 只记「到上限」「卡住」这类真的没做完的；判定无意义且已给出结论就不写 agenda，
+// 免得每小时堆一堆垃圾断点。
+func (b *Bridge) noteWrapUp(ev *Event, msgs []chatMsg, why, answer string) {
+	key := ""
+	uid := int64(0)
+	if ev != nil {
+		key = chatKey(ev, false)
+		uid = ev.UserID
+	}
+	tried := toolSnippets(msgs, 4)
+	b.trace.Write(TraceWrapUp, key, uid, why, answer, tried)
+	clean := strings.TrimSpace(stripTextToolCalls(answer))
+	if strings.Contains(why, "到上限") || clean == "" || len([]rune(clean)) < 8 {
+		goal := firstUserGoal(msgs)
+		b.agenda.Add(goal, why, "从最后一条工具结果接着做，别重复已试过的路", tried, time.Time{})
+	}
+}
+
+// firstUserGoal 从对话里挑最早的用户原话当议程目标（自省轮第一条是 prompt 本身）。
+func firstUserGoal(msgs []chatMsg) string {
+	for _, m := range msgs {
+		if m.Role != "user" {
+			continue
+		}
+		s := strings.TrimSpace(stripTextToolCalls(m.Content))
+		if s != "" {
+			return truncateRunes(strings.Join(strings.Fields(s), " "), 120)
+		}
+	}
+	return "未完成的一轮探索"
 }
 
 // wrapUpAnswer 收尾：明确告诉模型「不许再调工具，只用已有结果答」。
@@ -757,6 +856,11 @@ func parseKeepGoing(ans string) bool {
 	return false
 }
 
+// errFastWantsTools 是 chatFast 的内部哨兵：模型在没给工具的闲聊轮里硬写了
+// <tool_call>/DSML，说明它其实想动手。chat() 收到它就把请求升级进 EXPLORE 重跑。
+// 用约定的字符串而非 error 类型，是为了不污染 chatFast 的返回契约（它只回正文）。
+const errFastWantsTools = "\x00fast-wants-tools"
+
 // chatFast 闲聊管线：一次往返，不给工具。
 //
 // 不给工具的原因：27 个工具的 schema 约 4k token，塞进每轮请求会拉高首字延迟，
@@ -776,9 +880,19 @@ func (b *Bridge) chatFast(msgs []chatMsg) (string, error) {
 	// 归一化后当正文剥掉，别把 XML 发给用户。
 	msg = normalizeTextToolCalls(msg)
 	answer := stripTextToolCalls(strings.TrimSpace(msg.Content))
+	// 模型在没给工具的轮里硬写了工具调用 → 交给 chat() 升级 EXPLORE，
+	// 别用兜底话糊弄过去（实测「你的Claude装好了吗」就是这样变成「……」的）。
+	if len(msg.ToolCalls) > 0 {
+		return errFastWantsTools, nil
+	}
 	if answer == "" {
-		// 闲聊空了给一句人设话，别发空消息让用户以为掉线。
-		answer = "……"
+		// 真到这步说明降档重问也空了。别发「……」——那是哑巴回复，
+		// 用户问「装好了吗」收到一串点会以为掉线。给一句带信息量的。
+		if strings.Contains(msg.Content, toolCallOpen) || strings.Contains(msg.Content, "DSML") {
+			answer = "刚想动手查，话没组织好。你再说一遍？"
+		} else {
+			answer = "本王走神了，再说一遍。"
+		}
 	}
 	return answer, nil
 }
@@ -793,6 +907,8 @@ type exploreLimits struct {
 	budgetSec, extendSec, maxExtendSec, maxExtends int
 	// silent 为真时不发中途播报。自省没人看，播报只会往空会话里丢消息。
 	silent bool
+	// capture 返回真实执行轨迹，供自省保存断点，避免读取初始 msgs。
+	capture func([]chatMsg)
 }
 
 // exploreLoop 用户直接触发的探索：一切按配置来。
@@ -810,6 +926,11 @@ func (b *Bridge) exploreLoop(ev *Event, msgs []chatMsg) (string, error) {
 
 // exploreLoopWith 按给定限制跑探索循环。
 func (b *Bridge) exploreLoopWith(ev *Event, msgs []chatMsg, lim exploreLimits) (string, error) {
+	defer func() {
+		if lim.capture != nil {
+			lim.capture(append([]chatMsg(nil), msgs...))
+		}
+	}()
 	tools := b.buildTools()
 
 	// 三段式上限：软上限(20) → 续期判定 → 硬顶(100)。
@@ -856,6 +977,12 @@ func (b *Bridge) exploreLoopWith(ev *Event, msgs []chatMsg, lim exploreLimits) (
 	// 这句话原本只进对话历史、用户看不到，等于让人干等。先发出去，只发一次。
 	interimSent := false
 
+	// 退化护栏：模型偶尔每轮都吐同一个工具调用（实测 DSML 残渣会被反复解析成
+	// 未知工具 x，一路烧到硬顶 100 轮）。连续 3 次完全相同的调用就强制收尾，
+	// 并把「试过什么」留给 agenda，别把预算耗在无信息量的重试上。
+	lastCalls := ""
+	repeatCalls := 0
+
 	answer := ""
 	// definitive 一旦为真，说明已经拿到"一次性给全"的数据（改枪码/密码/行情…），
 	// 下一轮就不再提供工具，强制模型直接成文——避免它反复调同一个工具画蛇添足。
@@ -869,12 +996,16 @@ func (b *Bridge) exploreLoopWith(ev *Event, msgs []chatMsg, lim exploreLimits) (
 				why := fmt.Sprintf("到上限（%d 轮 / 续期 %d 次）", rounds, extends)
 				log.Printf("[qqbot] [explore] %s，收尾", why)
 				answer = b.wrapUpAnswer(msgs, why)
+				// P1 ΔState：撞硬顶说明还有没做完的活，写断点，下轮接着做。
+				b.noteWrapUp(ev, msgs, why, answer)
 				break
 			}
 			// 还有余量 → 问一次「还有没有明确值得做的下一步」
 			if !b.shouldKeepExploring(msgs, i) {
 				log.Printf("[qqbot] [explore] 第 %d 轮判定无继续意义，收尾", i)
-				answer = b.wrapUpAnswer(msgs, "判定没有继续的意义")
+				why := "判定没有继续的意义"
+				answer = b.wrapUpAnswer(msgs, why)
+				b.noteWrapUp(ev, msgs, why, answer)
 				break
 			}
 			extends++
@@ -924,6 +1055,21 @@ func (b *Bridge) exploreLoopWith(ev *Event, msgs []chatMsg, lim exploreLimits) (
 		}
 		// 把模型这次的工具请求写回对话，再逐条执行并回填结果
 		msgs = append(msgs, chatMsg{Role: "assistant", Content: msg.Content, ToolCalls: msg.ToolCalls})
+		sig := callSignature(msg.ToolCalls)
+		if sig != "" && sig == lastCalls {
+			repeatCalls++
+			if repeatCalls >= 3 {
+				why := "连续 3 轮重复同一工具调用，判停"
+				log.Printf("[qqbot] [explore] %s，收尾", why)
+				answer = b.wrapUpAnswer(msgs, why)
+				b.noteWrapUp(ev, msgs, why, answer)
+				break
+			}
+		} else {
+			repeatCalls = 0
+			lastCalls = sig
+		}
+		evolved := false
 		for _, call := range msg.ToolCalls {
 			res, e := tools.exec(toolContext{ev: ev, b: b}, call)
 			if e != nil {
@@ -931,9 +1077,22 @@ func (b *Bridge) exploreLoopWith(ev *Event, msgs []chatMsg, lim exploreLimits) (
 				log.Printf("[qqbot] tool %s 失败: %v", call.Function.Name, e)
 			}
 			msgs = append(msgs, chatMsg{Role: "tool", Content: res, ToolCallID: call.ID})
-			if definitiveTools[call.Function.Name] && e == nil {
+			// 完整清单对用户问答是终点，对后台研究只是输入；自省仍需实验、存卡和自测。
+			if !lim.silent && definitiveTools[call.Function.Name] && e == nil {
 				definitive = true
 			}
+			if isEvolveTool(call.Function.Name) && e == nil {
+				evolved = true
+			}
+		}
+		// P2：进化动作后**同一步内**刷新工具表（现状每轮 buildTools 已经拉 /tools，
+		// 这里显式重建并追加一句自测提示，让模型当场验证新工具而不是等下一轮）。
+		if evolved {
+			tools = b.buildTools()
+			msgs = append(msgs, chatMsg{Role: "user",
+				Content: "工具表已刷新。刚才写/重载的插件现在就在清单里，直接调一次验证它能用，别等下一轮。"})
+			b.trace.Write(TraceEvolve, chatKey(ev, false), ev.UserID, "reload+selftest", "", nil)
+			log.Printf("[qqbot] [loop] 进化动作 → 工具表已刷新（%d 个）", len(tools.defs))
 		}
 	}
 
@@ -947,6 +1106,22 @@ func (b *Bridge) exploreLoopWith(ev *Event, msgs []chatMsg, lim exploreLimits) (
 		}
 	}
 	return answer, nil
+}
+
+// callSignature 把一轮里的工具调用压成可比签名，用于识别「原地打转」。
+// 返回空串表示这轮没有工具调用，不参与重复判定。
+func callSignature(calls []ToolCall) string {
+	if len(calls) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	for _, c := range calls {
+		sb.WriteString(c.Function.Name)
+		sb.WriteByte(0)
+		sb.WriteString(c.Function.Arguments)
+		sb.WriteByte(0)
+	}
+	return sb.String()
 }
 
 // definitiveTools 调一次就能给出完整答案的工具（数据类/查询类）。
@@ -985,52 +1160,81 @@ func (b *Bridge) doChatTimeout(msgs []chatMsg, tools *toolRegistry, timeout time
 	}
 	// 思考档位：空 = 不传（用上游默认）。用户要"思考开到 max"时配最高档
 	// （v4-flash 是 xhigh、kimi 是 max）；模型不支持时网关会按 supported_efforts 自动降档。
-	if eff := strings.TrimSpace(b.cfg().ReasoningEffort); eff != "" {
+	eff := strings.TrimSpace(b.cfg().ReasoningEffort)
+	if eff != "" {
 		payload["reasoning_effort"] = eff
 	}
 	if tools != nil && len(tools.defs) > 0 {
 		payload["tools"] = tools.defs
 		payload["tool_choice"] = "auto"
 	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return zero, err
-	}
 	url := b.cfg().GatewayBase + "/chat/completions"
 	if timeout <= 0 {
 		timeout = time.Duration(b.cfg().TimeoutSeconds) * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+
+	// chatOnce 发一次请求，withEffort=false 时不带 reasoning_effort（降档重问用）。
+	chatOnce := func(withEffort bool) (chatRespMsg, error) {
+		p := payload
+		if !withEffort {
+			// 拷贝一份，删掉档位，别动原 payload
+			p = map[string]any{}
+			for k, v := range payload {
+				p[k] = v
+			}
+			delete(p, "reasoning_effort")
+		}
+		raw, err := json.Marshal(p)
+		if err != nil {
+			return zero, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
+		if err != nil {
+			return zero, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if b.cfg().GatewayKey != "" {
+			req.Header.Set("Authorization", "Bearer "+b.cfg().GatewayKey)
+		}
+		resp, err := b.client.Do(req)
+		if err != nil {
+			return zero, err
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if resp.StatusCode != http.StatusOK {
+			return zero, fmt.Errorf("gateway %d: %s", resp.StatusCode, truncateRunes(string(body), 200))
+		}
+		var out struct {
+			Choices []struct {
+				Message chatRespMsg `json:"message"`
+			} `json:"choices"`
+		}
+		if err := json.Unmarshal(body, &out); err != nil {
+			return zero, fmt.Errorf("解析网关响应: %w", err)
+		}
+		if len(out.Choices) == 0 {
+			return zero, fmt.Errorf("网关返回空 choices")
+		}
+		return out.Choices[0].Message, nil
+	}
+
+	msg, err := chatOnce(eff != "")
 	if err != nil {
 		return zero, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if b.cfg().GatewayKey != "" {
-		req.Header.Set("Authorization", "Bearer "+b.cfg().GatewayKey)
+	// 高思考档偶发把 token 全烧进 reasoning：content 空、finish_reason=length。
+	// 实测 v4-flash + 长 system 会这样，用户就收到「……」。降到默认档再问一次。
+	// 工具调用(content 空但有 tool_calls)是正常的，绝不重问，否则探索循环翻倍。
+	if eff != "" && strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0 {
+		log.Printf("[qqbot] [chat] %s 档返回空正文，降档重问一次", eff)
+		if msg2, err2 := chatOnce(false); err2 == nil && strings.TrimSpace(msg2.Content) != "" {
+			return msg2, nil
+		}
 	}
-	resp, err := b.client.Do(req)
-	if err != nil {
-		return zero, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusOK {
-		return zero, fmt.Errorf("gateway %d: %s", resp.StatusCode, truncateRunes(string(body), 200))
-	}
-	var out struct {
-		Choices []struct {
-			Message chatRespMsg `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return zero, fmt.Errorf("解析网关响应: %w", err)
-	}
-	if len(out.Choices) == 0 {
-		return zero, fmt.Errorf("网关返回空 choices")
-	}
-	return out.Choices[0].Message, nil
+	return msg, nil
 }
 
 // buildMessages 组装请求消息：system + 历史 + 本轮。

@@ -32,9 +32,22 @@ import (
 
 const toolCallOpen = "<tool_call>"
 
-// reResidualTag 独立出现的残留标签（不在 tool_call 块内的）。
-// 覆盖 DSML 的 invoke/parameter 和各种收尾写法。
-var reResidualTag = regexp.MustCompile(`(?s)</?[｜|]{0,2}DSML[｜|]{0,2}\s*(?:invoke|parameter|tool_call)?\s*>`)
+// reResidualTag 任意 DSML 标签（开/关、带任意属性、全角或半角竖线）。
+//
+// 旧版只认「不带属性的关标签」，线上自省轮实际输出的是
+//   <｜｜DSML｜｜ calls> / <｜｜DSML｜｜ invoke name="run_shell"> /
+//   <｜｜DSML｜｜ parameter name="command" string="true">
+// 这些带属性的开标签一个都剥不掉，残渣留在 answer 里被当成「完成」，
+// 空转补偿的 <8 字判定也永远不触发（2026-11-15 实测 171 字符残留）。
+var reResidualTag = regexp.MustCompile(`(?i)</?[｜|]{0,2}\s*DSML\s*[｜|]{0,2}[^>]*>`)
+
+var (
+	reDSMLInvoke    = regexp.MustCompile(`(?i)invoke\b`)
+	reDSMLParameter = regexp.MustCompile(`(?i)parameter\b`)
+	reDSMLCalls     = regexp.MustCompile(`(?i)calls\b`)
+	reDSMLName      = regexp.MustCompile(`(?i)\bname\s*=\s*"([^"]+)"`)
+	reDSMLString    = regexp.MustCompile(`(?i)\bstring\s*=\s*"true"`)
+)
 
 // reEmptyFence 剥掉内容后只剩一对三反引号的围栏。
 // 模型常写成 ```\n<tool_call>...</tool_call>\n```，块剥完就剩空围栏，发出去很难看。
@@ -132,6 +145,11 @@ func skipToolCallTail(s string) string {
 // 也不要拿坏参数去调工具。
 func parseTextToolCalls(content string) (string, []ToolCall) {
 	if !strings.Contains(content, toolCallOpen) {
+		// 网关偶尔直接吐 DeepSeek 原生 DSML（没有 <tool_call> 包裹）。
+		// 这种形态参数在标签后面、不是 JSON，必须走专用解析，否则整段被当正文。
+		if reResidualTag.MatchString(content) && reDSMLInvoke.MatchString(content) {
+			return parseDSMLToolCalls(content)
+		}
 		// 没有 <tool_call> 但可能有裸的 DSML 残留，也要清掉
 		out := reResidualTag.ReplaceAllString(content, "")
 		out = reEmptyFence.ReplaceAllString(out, "")
@@ -187,6 +205,107 @@ func parseTextToolCalls(content string) (string, []ToolCall) {
 
 	out := clean.String()
 	out = reResidualTag.ReplaceAllString(out, "")
+	out = reEmptyFence.ReplaceAllString(out, "")
+	return strings.TrimSpace(out), calls
+}
+
+// parseDSMLToolCalls 解析 DeepSeek 原生 DSML 工具调用。
+//
+// 线上真实形态（2026-11-15 18:45 自省轮）：
+//
+//	<｜｜DSML｜｜ calls>
+//	<｜｜DSML｜｜ invoke name="run_shell">
+//	<｜｜DSML｜｜ parameter name="command" string="true">cd /root/explore; uname -a</｜｜DSML｜｜ parameter>
+//	</｜｜DSML｜｜ invoke>
+//	</｜｜DSML｜｜ calls>
+//
+// 与 <tool_call> 形态的区别：参数不是 JSON 对象，而是「标签文本 + 标签体」的键值；
+// string="true" 表示值是字符串，其余按 JSON 字面量解析。参数不合法时不产生调用
+// （只把标签剥净），绝不把半截命令拿去执行。
+func parseDSMLToolCalls(content string) (string, []ToolCall) {
+	tags := reResidualTag.FindAllStringIndex(content, -1)
+	type pending struct {
+		name string
+		args map[string]any
+	}
+	var calls []ToolCall
+	var cur *pending
+	var clean strings.Builder
+	last := 0
+
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		raw, err := json.Marshal(cur.args)
+		if err == nil && cur.name != "" {
+			var tc ToolCall
+			tc.ID = fmt.Sprintf("dsml-%d", len(calls)+1)
+			tc.Type = "function"
+			tc.Function.Name = cur.name
+			tc.Function.Arguments = string(raw)
+			calls = append(calls, tc)
+		}
+		cur = nil
+	}
+
+	for i := 0; i < len(tags); i++ {
+		start, end := tags[i][0], tags[i][1]
+		clean.WriteString(content[last:start])
+		last = end
+		tag := content[start:end]
+		closing := strings.HasPrefix(strings.TrimSpace(tag), "</")
+
+		switch {
+		case reDSMLParameter.MatchString(tag):
+			if closing {
+				break // 关标签：值已在下面被跳过
+			}
+			stop := len(content)
+			if i+1 < len(tags) && tags[i+1][0] > end {
+				stop = tags[i+1][0]
+			}
+			value := content[end:stop]
+			last = stop // 参数值属于调用体，不进正文
+			if cur == nil {
+				break
+			}
+			m := reDSMLName.FindStringSubmatch(tag)
+			if len(m) < 2 || m[1] == "" {
+				break
+			}
+			if cur.args == nil {
+				cur.args = map[string]any{}
+			}
+			if reDSMLString.MatchString(tag) {
+				cur.args[m[1]] = value
+			} else {
+				var v any
+				if json.Unmarshal([]byte(strings.TrimSpace(value)), &v) == nil {
+					cur.args[m[1]] = v
+				} else {
+					cur.args[m[1]] = strings.TrimSpace(value)
+				}
+			}
+		case reDSMLInvoke.MatchString(tag):
+			if closing {
+				flush()
+			} else {
+				flush() // 上一个没关的 invoke 也先落地，绝不丢调用
+				name := ""
+				if m := reDSMLName.FindStringSubmatch(tag); len(m) > 1 {
+					name = m[1]
+				}
+				cur = &pending{name: name, args: map[string]any{}}
+			}
+		case reDSMLCalls.MatchString(tag) && closing:
+			flush()
+		}
+	}
+	flush()
+	clean.WriteString(content[last:])
+
+	out := reResidualTag.ReplaceAllString(clean.String(), "")
 	out = reEmptyFence.ReplaceAllString(out, "")
 	return strings.TrimSpace(out), calls
 }

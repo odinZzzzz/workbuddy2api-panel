@@ -3,6 +3,7 @@ package qqbot
 import (
 	"log"
 	"strings"
+	"time"
 )
 
 // recheck.go —— 发送前二次分析：这条回复现在还合适吗。
@@ -15,6 +16,8 @@ import (
 //
 // 数据类回复（含分享码/密码）跳过重判：用户问的是"码是多少"，答案不会因为
 // 别人插了两句话就失效，丢掉反而是错的。
+
+var recheckTimeout = 5 * time.Second
 
 // stillFits 判断 answer 在 fresh（生成期间的新消息）之后是否还值得发。
 //
@@ -56,7 +59,7 @@ func (b *Bridge) stillFits(answer string, fresh []string) bool {
 	sb.WriteString("不合适：已经有人答了 / 话题跳了 / 气氛变了 / 对方改口了。\n\n")
 	sb.WriteString("只回一个字：发 或 不发")
 
-	msg, err := b.doChat([]chatMsg{{Role: "user", Content: sb.String()}}, nil)
+	msg, err := b.doChatTimeout([]chatMsg{{Role: "user", Content: sb.String()}}, nil, recheckTimeout)
 	if err != nil {
 		log.Printf("[qqbot] recheck 调用失败（按「照发」处理）: %v", err)
 		return true

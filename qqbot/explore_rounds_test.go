@@ -178,9 +178,12 @@ func TestExploreDefaults(t *testing.T) {
 	}
 }
 
-// 自省三条边界：用户优先、静默、有硬顶。
+// 自省三条边界：只投递不直跑、双 worker 真跑、用自省专用 prompt。
+//
+// P0/P1/P2 之后 selfThinkOnce 不再自己调模型，只往低优先队列投 Signal；
+// 真正的执行权归独立 reflective worker。旧的「直接跑一轮」断言已过时。
 func TestSelfThink(t *testing.T) {
-	// ① busy 时直接跳过，一次模型都不调
+	// ① loop 未启动时只投递 Signal，同步一次模型都不该调
 	srv, bodies := captureGateway(t, func(_ int, _ map[string]any) string {
 		return `{"choices":[{"message":{"content":"不该被调到"}}]}`
 	})
@@ -191,15 +194,13 @@ func TestSelfThink(t *testing.T) {
 	cfg.KBEnabled = false
 	cfg.ArchivePath = ""
 	b := New(cfg)
-	b.busy.Store(true)
 	b.selfThinkOnce()
 	if n := len(bodies()); n != 0 {
-		t.Errorf("busy 时应跳过自省，实际调了 %d 次模型", n)
+		t.Errorf("selfThinkOnce 只该投递 Signal，不该同步调模型，实际调了 %d 次", n)
 	}
-	b.busy.Store(false)
 	srv.Close()
 
-	// ② 空闲时会真的跑一轮，且用的是自省 prompt
+	// ② 启动双 worker 后，自省在独立 reflective worker 上真的跑起来
 	srv2, bodies2 := captureGateway(t, func(round int, _ map[string]any) string {
 		if round == 1 {
 			return `{"choices":[{"message":{"content":"我研究了一下抖音下载。","tool_calls":[]}}]}`
@@ -216,18 +217,118 @@ func TestSelfThink(t *testing.T) {
 	cfg2.SelfThinkRounds = 10
 	cfg2.SelfThinkBudgetSeconds = 5
 	b2 := New(cfg2)
+	go b2.StartLoop() // 阻塞在 wg.Wait()，必须放 goroutine
+	waitLoopQueues(t, b2)
 	b2.selfThinkOnce()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(bodies2()) > 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 	bs := bodies2()
 	if len(bs) == 0 {
-		t.Fatal("空闲时自省应该真的跑")
+		t.Fatal("双 worker 启动后自省应该真的跑")
 	}
 	raw, _ := json.Marshal(bs[0])
 	if !strings.Contains(string(raw), "没人找你") {
 		t.Error("自省应使用自省专用的 prompt")
 	}
-	// 自省结束要把 busy 放回去，否则之后所有消息都被跳过
-	if b2.busy.Load() {
-		t.Error("自省结束后 busy 必须复位")
+}
+
+// 2026-11-15 自省空转事故：网关把调用写成原生 DSML 时，exploreLoop 必须
+// 真的执行工具并进入下一轮，而不是一轮 break 记成「完成（5s）」。
+func TestSelfThink_NativeDSMLNotOneShot(t *testing.T) {
+	dsml := `<｜｜DSML｜｜ calls>` +
+		`<｜｜DSML｜｜ invoke name="gunsmith_card_list">` +
+		`<｜｜DSML｜｜ parameter name="limit" string="false">5` +
+		`</｜｜DSML｜｜ parameter></｜｜DSML｜｜ invoke>` +
+		`</｜｜DSML｜｜ calls>`
+	srv, bodies := captureGateway(t, func(round int, _ map[string]any) string {
+		if round == 1 {
+			b, _ := json.Marshal(map[string]any{
+				"choices": []any{map[string]any{"message": map[string]any{"content": dsml}}},
+			})
+			return string(b)
+		}
+		return `{"choices":[{"message":{"content":"查完了，卡里没有新东西。","tool_calls":[]}}]}`
+	})
+	defer srv.Close()
+	cfg := Default()
+	cfg.GatewayBase = srv.URL
+	cfg.MemoryFile = ""
+	cfg.ProfileEnabled = false
+	cfg.KBEnabled = false
+	cfg.ArchivePath = ""
+	cfg.SelfThinkRounds = 10
+	cfg.SelfThinkBudgetSeconds = 20
+	b := New(cfg)
+
+	answer, err := b.exploreLoopWith(&Event{MessageType: "private"}, []chatMsg{
+		{Role: "user", Content: "现在没人找你，你有空。"},
+	}, exploreLimits{soft: 5, hard: 10, budgetSec: 20, silent: true})
+	if err != nil {
+		t.Fatalf("自省轮不该报错: %v", err)
+	}
+	if n := len(bodies()); n < 2 {
+		t.Errorf("原生 DSML 必须被解析并执行工具（至少 2 次网关往返），实际 %d 次", n)
+	}
+	if strings.Contains(answer, "DSML") {
+		t.Errorf("最终答案里不该残留 DSML: %q", answer)
+	}
+	// 工具结果应回灌进第二轮请求，证明不是空转。
+	raw, _ := json.Marshal(bodies())
+	if !strings.Contains(string(raw), "tool") || !strings.Contains(string(raw), "gunsmith_card_list") {
+		t.Errorf("第二轮请求里应该带工具结果/调用痕迹: %s", truncateRunes(string(raw), 300))
+	}
+}
+
+// 空转补偿：清洗后正文为空时，必须写 open agenda 断点，下轮才能续做。
+func TestReflective_EmptyAnswerWritesAgenda(t *testing.T) {
+	srv, _ := captureGateway(t, func(_ int, _ map[string]any) string {
+		return `{"choices":[{"message":{"content":"<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"x\"></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>","tool_calls":[]}}]}`
+	})
+	defer srv.Close()
+	cfg := Default()
+	cfg.GatewayBase = srv.URL
+	cfg.MemoryFile = ""
+	cfg.ProfileEnabled = false
+	cfg.KBEnabled = false
+	cfg.ArchivePath = ""
+	b := New(cfg)
+	b.runReflective(loopSignal{
+		kind: loopSelfThink, ev: &Event{MessageType: "private"}, key: "selfthink",
+		silent: true, startedAt: time.Now(),
+		msgs: []chatMsg{{Role: "user", Content: "现在没人找你，你有空。"}},
+	})
+	if _, ok := b.agenda.NextOpen(); !ok {
+		t.Error("DSML 残渣被剥空后应写 agenda 断点，否则每小时重新找事")
+	}
+}
+
+// 退化护栏：模型每轮都吐同一个工具调用时，不能一路烧到硬顶。
+func TestExplore_RepeatedToolCallStops(t *testing.T) {
+	srv, bodies := captureGateway(t, func(_ int, _ map[string]any) string {
+		return `{"choices":[{"message":{"content":"<tool_call>run_shell\n{\"command\":\"ls\"}</tool_call>","tool_calls":[]}}]}`
+	})
+	defer srv.Close()
+	cfg := Default()
+	cfg.GatewayBase = srv.URL
+	cfg.MemoryFile = ""
+	cfg.ProfileEnabled = false
+	cfg.KBEnabled = false
+	cfg.ArchivePath = ""
+	b := New(cfg)
+	_, err := b.exploreLoopWith(&Event{MessageType: "private"}, []chatMsg{
+		{Role: "user", Content: "查点东西"},
+	}, exploreLimits{soft: 100, hard: 100, budgetSec: 20, silent: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(bodies()); n > 8 {
+		t.Errorf("重复同一调用应 3~4 轮内判停，实际打了 %d 次网关", n)
 	}
 }
 

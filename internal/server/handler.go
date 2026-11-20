@@ -720,32 +720,50 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 // 而不是立刻放弃让调用方改绑。
 //
 // 参数与返回约定：
-//   - 取到号 → (acct, pool.StickyOK)
-//   - 号真的不可用（冷却/熔断/禁用/模型限额/积分保底/已移除）→ (nil, 对应 reason)，应立即解绑
-//   - 等到超时仍是满载 → (nil, pool.StickyBusy)，本次回落普通轮换但**保留绑定**
+//   - 取到号且**已占住在途名额** → (acct, pool.StickyOK, true)，调用方不要再 Acquire
+//   - 号真的不可用（冷却/熔断/禁用/模型限额/积分保底/已移除）→ (nil, 对应 reason, false)，应立即解绑
+//   - 等到超时仍是满载 → (nil, pool.StickyBusy, false)，本次回落普通轮换但**保留绑定**
 //
 // 为什么值得等：会话粘性的全部收益来自"上游 prompt cache 前缀不变"。一次改绑会让
 // 该会话几十万 token 的前缀作废并全量重算，代价远高于这一个请求多等几十毫秒。
 // 上限 stickyWaitBudget 内没等到就放弃本次（不阻塞用户），但绑定留着下次继续用。
 // ctx 取消（客户端断连）立即返回，不做无意义等待。
-func (h *Handler) stickyTakeWithWait(ctx context.Context, uid, model string) (*auth.Auth, string) {
-	const (
-		step       = 40 * time.Millisecond
-		stickyWait = 2 * time.Second
-	)
-	deadline := time.Now().Add(stickyWait)
+//
+// 为什么 Pick 与 Acquire 必须在这里原子完成：两者原本是调用方分开做的两步，
+// 中间存在窗口——Pick 判定"未满"拿到号，下一瞬间名额被同号的其他并发请求抢走，
+// Acquire 失败后调用方按"被抢"解绑，于是并发下同一个会话被反复改绑。
+// 把 Acquire 收进重试循环后，抢不到名额等价于"在途占满"，退避再试同一个号，
+// 绑定不再因为一次抢名额失败而丢失。
+// 粘性取号的退避参数。抽成包级变量而非函数内常量，唯一目的是让测试能把
+// stickyWaitBudget 调小（否则每个「等到满载放弃」的用例都要真等 5 秒）。
+// 生产路径只读不写，值在进程生命周期内固定。
+var (
+	stickyStep       = 40 * time.Millisecond
+	stickyWaitBudget = 5 * time.Second
+)
+
+func (h *Handler) stickyTakeWithWait(ctx context.Context, uid, model string) (*auth.Auth, string, bool) {
+	deadline := time.Now().Add(stickyWaitBudget)
 	for {
 		acct, reason := h.cfg.Pool.PickByUIDForModelReason(uid, model)
-		if acct != nil || reason != pool.StickyBusy {
-			return acct, reason
+		if acct == nil {
+			// 真正的不可用：直接交回 reason 让调用方解绑，不必等。
+			if reason != pool.StickyBusy {
+				return nil, reason, false
+			}
+		} else if h.cfg.Pool.Acquire(acct.UID) {
+			return acct, pool.StickyOK, true
+		} else {
+			// 名额在 Pick 与 Acquire 之间被抢：等价于满载，退避重试同一个号。
+			reason = pool.StickyBusy
 		}
 		if !time.Now().Before(deadline) {
-			return nil, reason
+			return nil, reason, false
 		}
 		select {
 		case <-ctx.Done():
-			return nil, reason
-		case <-time.After(step):
+			return nil, reason, false
+		case <-time.After(stickyStep):
 		}
 	}
 }
@@ -870,13 +888,33 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			heldUID = ""
 		}
 	}
-	// unbindSticky 解绑当前会话粘性号（stickyUID 非空时）。供「粘性号不可用/被抢」与 fail 共用。
+	// unbindSticky 解绑当前会话粘性号（stickyUID 非空时）。仅在「账号对该模型真正不可用」
+	// 与「realm 配置层矛盾」时调用。**在途占满/名额被抢不算不可用**——那是瞬时拥塞，
+	// 解绑的代价是该会话 prompt cache 前缀全废，比多等几十毫秒贵得多。
 	// 幂等：stickyUID 已空则空操作；不会误解绑其他轮的绑定。仅当 Session != nil 时 stickyUID 才会非空。
 	unbindSticky := func() {
 		if stickyUID != "" {
 			h.cfg.Session.Unbind(sessKey)
 			stickyUID = ""
 		}
+	}
+	// bindOnSuccess 成功路径收敛会话绑定（"粘性跟随最终成功号"）。
+	//
+	// 判据用 tried 精确区分两种"本次没落在粘性号上"：
+	//   ① **粘性号被真正试过并失败**（tried[stickyUID] 为真）→ 它是真不行，绑定收敛到成功号；
+	//   ② **粘性号只是满载没轮到试**（tried 不含它，本次临时借了别的号）→ **不改绑**。
+	//
+	// ② 必须保留原绑定：否则会话绑 A，A 一时满载 → 借 B 成功 → 绑定改到 B → 下次 A 空了
+	// 也不回去。A 上已建好的 prompt cache 前缀白费、B 上又要重建，来回抖两次两边全碎，
+	// 比"多等一次"贵得多。绑定稳定优先于"这次用了谁"。
+	bindOnSuccess := func(a *auth.Auth) {
+		if sessKey == "" || h.cfg.Session == nil || a == nil {
+			return
+		}
+		if stickyUID != "" && a.UID != stickyUID && !tried[stickyUID] {
+			return // 粘性号只是忙，没真失败：本次借号，不改绑
+		}
+		h.cfg.Session.Bind(sessKey, a.UID)
 	}
 	// fail 在轮转失败分支统一释放租约。**刻意不解绑会话粘性**。
 	//
@@ -1029,24 +1067,30 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	for i := 0; i < h.cfg.MaxRotate; i++ {
 		// 选号：粘性号优先（PickByUIDForModelReason 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
-		if stickyUID != "" {
+		acquired := false // 粘性路径已在 stickyTakeWithWait 内原子占名额
+		if stickyUID != "" && !tried[stickyUID] {
 			// 在途占满时**原地退避重取同一个号**，而不是改绑。
 			// 改绑的代价是该会话在上游的 prompt cache 前缀全部作废（几十万 token 重算）；
 			// 等待的代价只是这一个请求多几十毫秒。会话粘性的价值全在"前缀不变"上，
 			// 一遇并发就打散绑定等于把粘性关掉还多付一次换号。
-			acct, reason := h.stickyTakeWithWait(r.Context(), stickyUID, bareModel)
+			//
+			// 但**本次请求内已经试过的号必须跳过**：否则该号持续失败（402/429/500）时
+			// 每一轮轮转都会把它重新选回来，MaxRotate 耗尽后直接 503，明明池里还有好号。
+			// 这是"粘性优先"与"失败要能换号"的分界：粘性管跨请求的稳定，tried 管本次内的推进。
+			var reason string
+			acct, reason, acquired = h.stickyTakeWithWait(r.Context(), stickyUID, bareModel)
 			if acct == nil {
-				if reason == pool.StickyBusy {
-					// 等够了还是满载：本次回落普通轮换，但**保留绑定**——
-					// 下一个请求继续尝试同一个号，缓存前缀迟早能复用上。
-					acct = nil
-				} else {
+				if reason != pool.StickyBusy {
 					// 真正的不可用（冷却/熔断/禁用/模型限额/积分保底/号已移除）→ 解绑。
+					// StickyBusy（含"Pick 后名额被抢"）**保留绑定**：下一个请求继续试同一个号。
 					unbindSticky()
-					acct = nil
 				}
 			} else if realm != "" && acct.Realm() != realm {
 				// realm 不符是配置层矛盾（会话绑了跨域号），这类必须改绑。
+				if acquired {
+					h.cfg.Pool.Release(acct.UID)
+					acquired = false
+				}
 				unbindSticky()
 				acct = nil
 			}
@@ -1079,13 +1123,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		st.nick = acct.Nickname
 		tried[acct.UID] = true
 
-		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
-		if !h.cfg.Pool.Acquire(acct.UID) {
-			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
-			// 满载粘性号再浪费一次 PickByUID 往返（语义与 fail()/PickByUID-nil 的解绑一致）。
-			if stickyUID != "" && acct.UID == stickyUID {
-				unbindSticky()
-			}
+		// 占用在途名额：粘性路径已在 stickyTakeWithWait 内 CAS 成功，此处只处理普通轮换。
+		// **普通轮换抢名额失败也不解绑粘性号**：名额被抢是瞬时拥塞，不是账号不可用；
+		// 解绑会把一次拥塞升级成该会话换号（prompt cache 全废）。真不可用由
+		// ResolveForModel 的 validationSet 与 PickByUIDForModelReason 的 reason 判定。
+		if !acquired && !h.cfg.Pool.Acquire(acct.UID) {
 			if !rotateBackoff(i, r.Context()) {
 				// 客户端已断连：换号重试无意义，终止轮转走末端错误透传。
 				break
@@ -1364,7 +1406,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				h.cfg.Pool.NoteSuccess(acct.UID)
 				h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
 				if sessKey != "" && h.cfg.Session != nil {
-					h.cfg.Session.Bind(sessKey, acct.UID)
+					bindOnSuccess(acct)
 				}
 			default:
 				// 真成功：这一跳读完且上游没有报错，才记成功并让粘性跟上。
@@ -1388,7 +1430,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 粘性跟随最终成功号：本轮成功的账号成为该会话的粘性绑定（覆盖旧绑定）。
 				// 若 sticky 号失败、轮换到别的号成功，这里把会话重绑到新号，多轮对话下一跳不再随机抽。
 				if sessKey != "" && h.cfg.Session != nil {
-					h.cfg.Session.Bind(sessKey, acct.UID)
+					bindOnSuccess(acct)
 				}
 			}
 			credit, hasCredit := stats.Credit()
@@ -1482,7 +1524,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		h.cfg.Pool.BlockModelClear(acct.UID, bareModel)
 		if sessKey != "" && h.cfg.Session != nil {
-			h.cfg.Session.Bind(sessKey, acct.UID)
+			bindOnSuccess(acct)
 		}
 		// 成本账本（非流式）：从聚合响应的 usage 取 credit 与 token 总数。
 		if hasCredit {

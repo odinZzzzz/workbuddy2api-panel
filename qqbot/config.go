@@ -140,6 +140,15 @@ type Config struct {
 	// SelfThinkBudgetSeconds 单次自省的时间预算。
 	SelfThinkBudgetSeconds int `json:"self_think_budget_seconds"`
 
+	// CordisHost 插件宿主地址（如 http://127.0.0.1:8091）。为空 = 关闭插件引擎。
+	// 本机会话/测试环境留空，手机上才填 —— Windows 上跑测试不会去连不存在的服务。
+	CordisHost string `json:"cordis_host"`
+
+	// CordisInvokeTimeoutSeconds 调一次动态工具的等待上限（秒，默认 30）。
+	// 30 秒对手机操作够用；但让 bot 转交给 PC 的 DSH 跑一整个 agent 回合要 20~120 秒，
+	// 那时必须调大（手机 qqbot.json 里配 300），否则 bot 会先超时、把成功的结果丢掉。
+	CordisInvokeTimeoutSeconds int `json:"cordis_invoke_timeout_seconds"`
+
 	// ProfileEnabled 是否拉群友画像（昵称/等级/签名/号位数）；默认 true。
 	ProfileEnabled bool `json:"profile_enabled"`
 
@@ -217,6 +226,8 @@ type Config struct {
 	// NoProactive 关掉"主动插话"：只回 @ 和明确召唤，其余全部不判。
 	// 嫌它话多时一键关掉，比调节流参数快。
 	NoProactive bool `json:"no_proactive"`
+	// ProactiveReplyPercent >0 用概率准入代替模型插话判定；0 保持旧行为。
+	ProactiveReplyPercent int `json:"proactive_reply_percent"`
 	// ProactiveCooldownSeconds 主动插话后的冷却（秒，默认 300）。
 	ProactiveCooldownSeconds int `json:"proactive_cooldown_seconds"`
 	// ProactivePerHour 每小时主动插话上限（默认 6，0 = 不限）。
@@ -321,23 +332,25 @@ func Default() Config {
 		// "这设计真蠢"），一律不算攻击——宁可漏判，也不要动不动切龙王。
 		AttackKeywords: []string{"傻逼", "煞笔", "智障", "弱智", "你妈", "去死", "滚蛋", "狗东西", "人工智障", "蠢货"},
 		// 默认把思考开到当前模型的最高档（deepseek-v4-flash 支持 low/high/xhigh）。
-		ReasoningEffort:          "xhigh",
-		ToolsEnabled:             true,
-		MaxToolRounds:            DefaultExploreMaxRounds,
-		ChatTimeoutSeconds:       DefaultChatTimeoutSeconds,
-		ExploreBudgetSeconds:     DefaultExploreBudgetSeconds,
-		ExploreSoftRounds:        DefaultExploreSoftRounds,
-		ExploreExtendSeconds:     DefaultExploreExtendSeconds,
-		ExploreMaxExtendSeconds:  DefaultExploreMaxExtendSeconds,
-		ExploreMaxExtends:        DefaultExploreMaxExtends,
-		SelfThinkEnabled:         true,
-		SelfThinkIntervalMinutes: DefaultSelfThinkIntervalMinutes,
-		SelfThinkRounds:          DefaultSelfThinkRounds,
-		SelfThinkBudgetSeconds:   DefaultSelfThinkBudgetSeconds,
-		ProfileEnabled:           true,
-		StickerCommand:           []string{"表情", "来个表情", "发表情"},
-		PokeBack:                 true,
-		PokeReply:                "戳什么戳？手痒就跪下。",
+		ReasoningEffort:            "xhigh",
+		ToolsEnabled:               true,
+		MaxToolRounds:              DefaultExploreMaxRounds,
+		ChatTimeoutSeconds:         DefaultChatTimeoutSeconds,
+		ExploreBudgetSeconds:       DefaultExploreBudgetSeconds,
+		ExploreSoftRounds:          DefaultExploreSoftRounds,
+		ExploreExtendSeconds:       DefaultExploreExtendSeconds,
+		ExploreMaxExtendSeconds:    DefaultExploreMaxExtendSeconds,
+		ExploreMaxExtends:          DefaultExploreMaxExtends,
+		SelfThinkEnabled:           true,
+		SelfThinkIntervalMinutes:   DefaultSelfThinkIntervalMinutes,
+		SelfThinkRounds:            DefaultSelfThinkRounds,
+		SelfThinkBudgetSeconds:     DefaultSelfThinkBudgetSeconds,
+		CordisHost:                 "", // 默认关，手机上显式配 http://127.0.0.1:8091
+		CordisInvokeTimeoutSeconds: 30,
+		ProfileEnabled:             true,
+		StickerCommand:             []string{"表情", "来个表情", "发表情"},
+		PokeBack:                   true,
+		PokeReply:                  "戳什么戳？手痒就跪下。",
 	}
 }
 

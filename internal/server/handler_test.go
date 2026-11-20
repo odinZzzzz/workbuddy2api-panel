@@ -542,6 +542,9 @@ func TestChatStickySuccessKeepsBinding(t *testing.T) {
 // TestChatStickyFullFallsBackToRotation 端到端验证 C3 语义：粘性号满载不可用时，
 // 请求在同一轮内解绑并回落普通轮换选中健康账号，绑定收敛到最终成功号——而非空耗一轮。
 func TestChatStickyFullFallsBackToRotation(t *testing.T) {
+	// 粘性号满载时等满预算仍拿不到名额，本次回落普通轮换——但要快，别真等 5 秒。
+	withShortStickyWait(t, 150*time.Millisecond)
+
 	st := newBindStore()
 	sess := session.New(session.Config{
 		TTL:       time.Minute,
@@ -552,7 +555,7 @@ func TestChatStickyFullFallsBackToRotation(t *testing.T) {
 		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
 		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
 	)
-	// bad 占满唯一在途名额：PickByUID 将返回 nil（healthy 但 inFlight 满）→ 解绑 + 回落轮换。
+	// bad 占满唯一在途名额：粘性取号等到超时仍是 StickyBusy → 本次回落轮换。
 	p.SetMaxInFlight(1)
 	p.Acquire("bad")
 
@@ -570,11 +573,13 @@ func TestChatStickyFullFallsBackToRotation(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != 200 {
-		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+		t.Fatalf("code=%d body=%s（满载必须回落成功，不能因为粘性号忙就 503）", rec.Code, rec.Body)
 	}
-	// 满载粘性号被解绑，绑定收敛到最终成功号 good。
-	if uid, ok := st.lastUID("conv-1"); !ok || uid != "good" {
-		t.Fatalf("sticky binding should fall back to good, got %s ok=%v (binds=%v)", uid, ok, st.binds)
+	// **绑定必须仍然是 bad**：本次只是临时借 good 完成请求。
+	// 若这里改绑到 good，下次 bad 空出来也不会回去——A→B→A 来回抖两次，
+	// 两边上游 prompt cache 前缀全碎，正是命中率锯齿的成因。
+	if uid, ok := st.lastUID("conv-1"); !ok || uid != "bad" {
+		t.Fatalf("满载回落只借号、不该改绑：want bad, got %s ok=%v (binds=%v)", uid, ok, st.binds)
 	}
 	p.Release("bad")
 }

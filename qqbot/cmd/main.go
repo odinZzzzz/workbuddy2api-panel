@@ -74,8 +74,12 @@ func main() {
 		safego.Go("qqbot archive", func() { arch.Start(interval) })
 	}
 
+	// 两个独立 worker：用户回复 / 自省各自一条 goroutine，互不阻塞。
+	// 必须在自省定时器之前启动，否则低优先队列还没建好。
+	safego.Go("qqbot agentloop", func() { br.StartLoop() })
+
 	// 定时自省：没人找它的时候自己找事研究（默认每小时，100~150 轮）。
-	// 用户优先——有消息在处理就跳过这一轮，见 selfthink.go。
+	// 有 open agenda 就续做；自省在独立 worker 跑，不占用用户回复。
 	safego.Go("qqbot selfthink", func() { br.StartSelfThink() })
 
 	safego.Go("qqbot main ticker", func() {

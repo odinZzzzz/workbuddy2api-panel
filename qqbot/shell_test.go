@@ -209,6 +209,12 @@ func TestNeedsTools(t *testing.T) {
 		"看看行情", "把文件压缩一下", "怎么弄这个报错", "试试 curl",
 		"https://v.douyin.com/xxx/", "www.example.com", "截屏发我",
 		"解析一下这个链接", "跑个脚本",
+		// 自进化：漏这些词模型就看不到 deepseek_code/plugin_write（实测回「……」）
+		"自己写一个插件，装到插件引擎里", "给插件引擎加个工具", "看看现在有哪些插件",
+		"把插件重载一下", "重启自己", "重启你自己，现在",
+		// 手机 / MIUI app 交互（plugin__mui-phone__*）：漏判模型看不到工具表
+		"打开微信", "点一下那个按钮", "帮我切到相机", "看看现在屏幕上是什么",
+		"把设置页截屏发我", "锁屏没", "前台是哪个 app", "滑到下一页",
 	}
 	for _, c := range task {
 		if !needsTools(c, false) {

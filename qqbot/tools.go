@@ -255,7 +255,11 @@ func (b *Bridge) buildTools() *toolRegistry {
 			if err := json.Unmarshal(args, &in); err != nil {
 				return "", fmt.Errorf("参数解析失败: %w", err)
 			}
-			path, err := writeSolution(in.Name, in.Body)
+			dir := strings.TrimSpace(tc.b.cfg().KBDir)
+			if dir == "" {
+				dir = solutionDir() // 旧配置未填 kb_dir 时保持原行为
+			}
+			path, err := writeSolutionToDir(dir, in.Name, in.Body)
 			if err != nil {
 				return "", err
 			}
@@ -872,6 +876,29 @@ func (b *Bridge) buildTools() *toolRegistry {
 			}
 			return "记住了", nil
 		})
+
+	// ── 自进化工具组（写插件 / 加工具 / 删 / 重载 / 重启 / 让 deepseek 写码）──
+	// 这组固定挂上，让模型永远知道「我能给自己加能力」。
+	for _, spec := range SelfEvolveTools(b.dyn) {
+		add(spec.Name, spec.Desc, spec.Params, spec.Exec)
+	}
+
+	// ── Cordis 宿主里的动态工具 ──
+	// 每轮 buildTools 拉一次：插件刚 plugin_write 完，下一轮就能调，不用重启。
+	// 拉失败只记日志，绝不让一条聊天挂掉（宿主是旁路，不是主链路）。
+	if b.dyn != nil && b.dyn.Enabled() {
+		if defs, err := b.dyn.FetchDynamicDefs(); err != nil {
+			log.Printf("[qqbot] [dynamic] 拉插件工具失败: %v", err)
+		} else {
+			for _, def := range defs {
+				name := def.Function.Name
+				r.defs = append(r.defs, def)
+				r.execs[name] = func(tc toolContext, a json.RawMessage) (string, error) {
+					return b.dyn.Invoke(name, a)
+				}
+			}
+		}
+	}
 
 	return r
 }

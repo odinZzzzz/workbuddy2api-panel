@@ -1,6 +1,7 @@
 package qqbot
 
 import (
+	"math/rand"
 	"sort"
 	"strings"
 	"sync"
@@ -106,6 +107,9 @@ func (g *Gate) Decide(cfg Config, key, text string, atBot bool, judge ChimeJudge
 	if pend == nil {
 		return d
 	}
+	if pend.proactive && cfg.ProactiveReplyPercent > 0 {
+		return g.applyChime(cfg, key, proactiveRoll(cfg.ProactiveReplyPercent, rand.Intn(100)), false, true)
+	}
 	// 规则判不了 → 锁外问一轮模型，再回来落状态。
 	//
 	// **绝不能持锁调模型**：一次 1~3 秒，会把整个房间的消息串行堵在网络后面。
@@ -115,6 +119,13 @@ func (g *Gate) Decide(cfg Config, key, text string, atBot bool, judge ChimeJudge
 	}
 	chime := judge(pend.recent, text)
 	return g.applyChime(cfg, key, chime, false, pend.proactive)
+}
+
+func proactiveRoll(percent, roll int) bool {
+	if percent > 100 {
+		percent = 100
+	}
+	return percent > 0 && roll >= 0 && roll < percent
 }
 
 // pendingChime 规则说不清、需要模型裁决时的上下文快照。

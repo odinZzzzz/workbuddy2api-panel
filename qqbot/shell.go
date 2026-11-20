@@ -134,19 +134,83 @@ func clipOutput(s string) string {
 		strings.TrimLeft(s[len(s)-tail:], "\n")
 }
 
-// SaveSolutionDir 探索成功后的方法卡片存放处（kb 目录，bot 自己写、热加载生效）。
+// solutionDir 默认方法卡目录。线上 remember_solution 优先用 cfg.KBDir。
 func solutionDir() string {
 	return "kb"
 }
 
-// writeSolution 把一条"试成功的方法"落成 kb 卡片。
-// 用独立文件而不是覆盖汇总卡，避免它把已有的卡片改坏。
+// writeSolution 兼容旧调用：写到默认 kb 目录。
 func writeSolution(name, body string) (string, error) {
+	return writeSolutionToDir(solutionDir(), name, body)
+}
+
+// writeSolutionToDir 把一条"试成功的方法"落成指定目录下的 kb 卡片。
+// 首行必须是 keys:，否则 loadKBDir 会把整张卡当成无关键词卡跳过。
+// 先写同目录临时文件再 rename，避免读到半张卡。
+func writeSolutionToDir(dir, name, body string) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", fmt.Errorf("需要 name")
 	}
-	// 文件名消毒：只留中文/字母/数字/短横，避免 ../ 逃逸
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return "", fmt.Errorf("需要 body")
+	}
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return "", fmt.Errorf("知识库目录为空")
+	}
+
+	cleanName := cleanSolutionLine(name)
+	if cleanName == "" {
+		return "", fmt.Errorf("name 不能只有换行或空白")
+	}
+	fn := sanitizeSolutionFilename(cleanName)
+	keys := solutionKeywords(cleanName, fn)
+	if len(keys) == 0 {
+		return "", fmt.Errorf("name 无法生成检索关键词")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "方法-"+fn+".md")
+	content := "keys: " + strings.Join(keys, ", ") + "\n\n# " + cleanName + "\n\n" + body + "\n"
+
+	tmp, err := os.CreateTemp(dir, ".solution-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// cleanSolutionLine 把名称压成单行，防止换行伪造 keys: 或其他头部字段。
+func cleanSolutionLine(name string) string {
+	name = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ", ",", " ", "，", " ").Replace(name)
+	return strings.Join(strings.Fields(name), " ")
+}
+
+// sanitizeSolutionFilename 只留中文/字母/数字/短横，避免 ../ 逃逸。
+func sanitizeSolutionFilename(name string) string {
 	var b strings.Builder
 	for _, r := range name {
 		switch {
@@ -159,16 +223,30 @@ func writeSolution(name, body string) (string, error) {
 	}
 	fn := strings.Trim(b.String(), "-")
 	if fn == "" {
-		fn = "solution"
+		return "solution"
 	}
-	dir := solutionDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
+	return fn
+}
+
+// solutionKeywords 从名称生成可被 matchKBIn 子串命中的关键词。
+func solutionKeywords(cleanName, filename string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(k string) {
+		k = strings.TrimSpace(k)
+		lower := strings.ToLower(k)
+		if k == "" || seen[lower] {
+			return
+		}
+		seen[lower] = true
+		out = append(out, k)
 	}
-	path := filepath.Join(dir, "方法-"+fn+".md")
-	content := "# " + name + "\n\n" + strings.TrimSpace(body) + "\n"
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		return "", err
+	add(cleanName)
+	for _, part := range strings.Fields(cleanName) {
+		add(part)
 	}
-	return path, nil
+	if filename != "solution" {
+		add(filename)
+	}
+	return out
 }

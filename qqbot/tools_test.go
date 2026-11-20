@@ -131,6 +131,7 @@ var wantTools = []string{
 	"douyin_hot", "douyin_read", "draw_chart", "rewrite_self", "run_shell", "web_search", "remember_solution", "draw_sticker", "get_sticker_template", "gunsmith_card_list", "gunsmith_code",
 	"list_sticker_templates", "market", "official_news", "poke_user", "recall_user",
 	"remember_note", "search_history", "send_face", "send_pet", "send_sticker", "send_voice",
+	"plugin_list", "plugin_write", "plugin_delete", "plugin_reload", "restart_self", "deepseek_code",
 }
 
 // newToolTestBridge 造一个能跑工具的 Bridge：
