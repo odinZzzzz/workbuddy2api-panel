@@ -13,10 +13,10 @@ import (
 // sanitizeFeatures 特征预检：任一命中才进入净化（strings.Contains 快速路径，
 // 普通请求全不中 → 原样返回，零分配）。
 var sanitizeFeatures = []string{
-	"x-anthropic-billing-header", // header 键值段键名
-	"cc_entrypoint=",             // 尾随裸键值（截断前缀即可命中）
-	"You are Claude Code",        // 身份句（截断前缀即可命中）
-	"Main branch (",              // 注入指令句（截断前缀即可命中）
+	"x-anthropic-billing-header",                      // header 键值段键名
+	"cc_entrypoint=",                                  // 尾随裸键值（截断前缀即可命中）
+	"You are Claude Code",                             // 身份句（截断前缀即可命中）
+	"Main branch (",                                   // 注入指令句（截断前缀即可命中）
 	"You are a coding agent running in the Codex CLI", // Codex instructions 首段（截断前缀即可命中）
 	"github.com/anthropics/",                          // 反馈句里的 Anthropic 仓库链接
 	"11128",                                           // 上游反探测：裸数字错误码
@@ -103,11 +103,6 @@ var sanitizeRewrites = [][2]string{
 // 位置跑一次自动机。实测 80KB 文本：canon 级 40µs，(?i) 级 548-879µs。
 // ci 版本同时充当「规则到底是什么」的唯一规范，canon 只是它的快路投影。
 const (
-	// sanitizeInv 不可见分隔符全家桶：Go 的 \s 只含 [\t\n\f\r ]，
-	// 不含 U+00A0/U+200B，而网关对「零宽字符插在词间」照样判定，
-	// 所以每条句式规则都显式吃这一族（实测 200B/200C/200D/2060/FEFF 都在野外）。
-	sanitizeInv = `[\s\p{Zs}\x{200B}\x{200C}\x{200D}\x{2060}\x{FEFF}]*`
-
 	// sanitizeDshIdentityPat 自我介绍句式 + 品牌归属。
 	//
 	// 三个必须保留的边界：
@@ -132,33 +127,14 @@ const (
 	// 都会失配）。选语义损失最小的改法：只把 A 句尾的语序换掉，一个词都不删 ——
 	// 品牌全名保留，句子意思完全不变，也不像插入不可见字符那样在提示词里留下
 	// 无法 diff 的痕迹。
-	// 实测漂移：老版是 `…through the DeepSeek\u200B Harness Web GUI whose URL the runtime
-	// context names.`，新版内核已改成 `…through the DeepSeek Harness Web GUI at ${webUrl}.`，
-	// 甚至本会话 system 里连 Harness 都被 purge 成 `…through the DeepSeek Web GUI at …`。
-	// 所以品牌段必须**整体可选**，只锚 "Web GUI" 这个稳定词，否则新形态会漏。
 	sanitizeDshGuiPat = `(You are interacting with the user through the ` +
-		`(?:DeepSeek` + sanitizeInv + `(?:Harness` + sanitizeInv + `)?)?Web` + sanitizeInv + `GUI)` +
-		`(?:` + sanitizeInv + `whose URL the runtime context names\.|` +
-		sanitizeInv + `at[^\n]{0,200}?\.)?`
+		`DeepSeek[ \t]+Harness[ \t]+Web[ \t]+GUI) whose URL the runtime context names\.`
 
 	// sanitizeBrandPat 品牌词缩减：`DeepSeek Harness` 单独出现放行，但与 GUI 描述句
 	// （this page / this GUI / this app）连续出现时命中同一套校验；缩成 `DeepSeek`
 	// 即可通过，语义损失最小。只吃空格/制表符：`deepseek-harness`、
 	// `deepseek_harness`、`/opt/deepseek-harness/app` 这类路径与标识符必须原样保留。
-	// 品牌词里可能夹零宽空格（U+200B）：官方发布版就是 `DeepSeek\u200B Harness`。
-	// 只吃空格/制表符/零宽空格，路径与标识符（deepseek-harness）必须原样保留。
-	sanitizeBrandPat = `DeepSeek` + sanitizeInv + `Harness`
-
-	// sanitizeGuiURLPat GUI 段的 B 句（`Current ... Web GUI URL: "http://..."`）。
-	// README 实测：A 句+B 句连续出现才判定，B 句在 system 尾部（偏移 6552 左右），
-	// 只修开头的做法够不到它。
-	sanitizeGuiURLPat = `Current` + sanitizeInv + `(?:DeepSeek` + sanitizeInv +
-		`(?:Harness` + sanitizeInv + `)?)?Web` + sanitizeInv + `GUI` + sanitizeInv +
-		`URL:?[^\n]*`
-
-	// sanitizeAtTokenHint / sanitizeGuiURLHint 探针（全小写，必须是匹配文本的子串）
-	sanitizeAtTokenHint = "prefixed with"
-	sanitizeGuiURLHint  = "web gui url"
+	sanitizeBrandPat = `DeepSeek[ \t]+Harness`
 )
 
 var (
@@ -177,9 +153,6 @@ var (
 	// 多空格/大小写变体，因此不需要 canon 版本。
 	sanitizeBrandRe   = regexp.MustCompile("(?i)" + sanitizeBrandPat)
 	sanitizeBrandRepl = "DeepSeek"
-
-	sanitizeGuiURLRe   = regexp.MustCompile("(?i)" + sanitizeGuiURLPat)
-	sanitizeGuiURLRepl = "The runtime context supplies the GUI URL."
 )
 
 // ── 指纹探测（热路径）──────────────────────────────────────────────────────
@@ -199,19 +172,21 @@ const (
 	maskIdentity                          // 自我介绍句式
 	maskGui                               // GUI 描述段
 	maskBrand                             // 品牌缩减
-	maskAtToken                           // @ 文件引用句（把 @ 换成 (at)）
-	maskGuiURL                            // GUI 段 B 句（Current … Web GUI URL: "…"）
+	maskPaths                             // DSH「@ 路径说明段」整段改写（不分角色，见 sanitizeDshPathsRe）
 )
 
 // 句式层三条规则的位：identity=false（user/tool 数据）时整体清掉。
-const maskSentenceLayer = maskIdentity | maskGui | maskBrand | maskAtToken | maskGuiURL
+//
+// maskPaths **不在**这里：上游对那段说明是按连续原文匹配、**不分角色**，放进 user
+// 里同样 400（sanitizeDshPathsRe 的注释有实测依据），所以它必须在所有角色上生效。
+const maskSentenceLayer = maskIdentity | maskGui | maskBrand
 
 // 折叠探针（全小写）。每条都必须是**对应规则匹配文本的子串**——探测只准超、不准漏：
 // 假阳性只多跑一次正则，假阴性会让指纹原样出站（那正是这条流水线存在的理由）。
 // 与规则的同步关系由 sanitize_probe_test.go 的对拍用例钉住。
 const (
 	sanitizeBrandHint  = "harness"
-	sanitizeGuiHint    = "gui"
+	sanitizeGuiHint    = "whose url the runtime context names"
 	sanitizeYouAreHint = "you are"
 )
 
@@ -284,15 +259,9 @@ func probeMask(text string) sanitizeMask {
 			if foldAt(text, i, sanitizeBrandHint) {
 				m |= maskBrand
 			}
-		case 'g':
-			// GUI 段探针（"gui"）：措辞已漂移，不能再靠 "whose url the runtime context names"
-			// 这种旧尾巴做探针，只认稳定词 GUI 本身。
+		case 'w':
 			if foldAt(text, i, sanitizeGuiHint) {
 				m |= maskGui
-			}
-		case 'w':
-			if foldAt(text, i, sanitizeGuiURLHint) {
-				m |= maskGuiURL
 			}
 		case 'y':
 			if foldAt(text, i, sanitizeYouAreHint) {
@@ -301,9 +270,6 @@ func probeMask(text string) sanitizeMask {
 		case 'p':
 			if foldAt(text, i, verbPoweredBy) {
 				verb = verb || inIdentityWindow(youAreAt, i)
-			}
-			if foldAt(text, i, sanitizeAtTokenHint) {
-				m |= maskAtToken
 			}
 		case 'b':
 			if foldAt(text, i, verbBuiltOn) || foldAt(text, i, verbBuiltBy) {
@@ -324,6 +290,10 @@ func probeMask(text string) sanitizeMask {
 		case 't':
 			if foldAt(text, i, verbTrainedBy) {
 				verb = verb || inIdentityWindow(youAreAt, i)
+			}
+			// DSH @ 路径说明段的预检：段内不含品牌词，只能靠它自己的字面量命中。
+			if foldAt(text, i, sanitizeDshPathsHint) {
+				m |= maskPaths
 			}
 		}
 	}
@@ -367,19 +337,8 @@ func sanitizeTextScoped(text string, identity bool) string {
 		// GUI 段规则要认品牌全名，必须排在品牌缩减之前（先缩就锚不到了）。
 		text = sanitizeDshGuiCanonRe.ReplaceAllString(text, sanitizeDshGuiRepl)
 	}
-	if mask&maskGuiURL != 0 {
-		text = sanitizeGuiURLRe.ReplaceAllString(text, sanitizeGuiURLRepl)
-	}
 	if mask&maskBrand != 0 {
 		text = strings.ReplaceAll(text, "DeepSeek Harness", sanitizeBrandRepl)
-	}
-	// @ 文件引用句：上游对「Tokens prefixed with @ are paths…」这类句式判定，
-	// 真机 A/B 结论是**去掉任意一个 @ 就 200**。这里把 @ 换成 (at)，语义不变。
-	if mask&maskAtToken != 0 {
-		// 决定性字形是**第一个 @**（索引 21），网关只认半角；全角 ＠ 会被折回半角再判定，
-		// 所以两种都换。只改字形、不删词，语义不变。
-		text = strings.ReplaceAll(text, "@", "(at)")
-		text = strings.ReplaceAll(text, "\uFF20", "(at)")
 	}
 	// 快路只吃规范形态：重探一次，仍有残留才动用 (?i) 正则。
 	// 命中路径多付一次探测（~70µs/80KB），换掉三次全量 (?i) 扫描（~2ms）。
@@ -395,6 +354,11 @@ func sanitizeTextScoped(text string, identity bool) string {
 				text = sanitizeBrandRe.ReplaceAllString(text, sanitizeBrandRepl)
 			}
 		}
+	}
+	// @ 路径说明段：整段同义改写（不分角色，见 sanitizeDshPathsRe 的实测依据）。
+	// 放在句式层之后、KV/header 剥离之前：它改的是长段说明文本，与键值剥离互不影响。
+	if mask&maskPaths != 0 {
+		text = sanitizeDshPathsRe.ReplaceAllString(text, sanitizeDshPathsRepl)
 	}
 	if mask&maskLiteral != 0 {
 		if sanitizeHdrRe.MatchString(text) {
@@ -520,16 +484,25 @@ func sanitizeMessages(messages []any) bool {
 		// 早期版本在此 continue，导致这类消息的 tool_calls 完全不被净化。
 		// identity 按角色判定：只有身份载体才走句式层（见 identityRole）。
 		identity := identityRole(m["role"])
+		// assistant 正文是「上游注入身份指令」的回流载体：模型在上一轮把服务端注入的
+		// 身份句（"…identify yourself as …"）复述进思维链 / 正文，客户端把它带回历史，
+		// 下一轮原样出站即命中。system / user 里的同形句是用户自己写的人设，不洗
+		// （见 scrubInjectedIdentity 的作用域说明）。
+		var contentPost func(string) string
+		if role, _ := m["role"].(string); role == "assistant" {
+			contentPost = scrubInjectedIdentity
+		}
 		if c, ok := m["content"]; ok {
-			if nc, ch := sanitizeContentScoped(c, identity); ch {
+			if nc, ch := sanitizeContentPost(c, identity, contentPost); ch {
 				m["content"] = nc
 				changed = true
 			}
 		}
 		// reasoning_content（思维链回填字段，见 thinking.go/sse.go）实测同样
 		// 携带指纹，与 content 同等净化。string 形态直接走 sanitizeText。
+		// 注入身份指令的复述也走这里（它是滚雪球的主要载体）。
 		if rc, ok := m["reasoning_content"].(string); ok {
-			if s := sanitizeTextScoped(rc, false); s != rc {
+			if s := scrubInjectedIdentity(sanitizeTextScoped(rc, false)); s != rc {
 				m["reasoning_content"] = s
 				changed = true
 			}
@@ -539,7 +512,7 @@ func sanitizeMessages(messages []any) bool {
 		// reasoning_content / tool_calls —— 镜像进 reasoning 的指纹原样出站，
 		// 裸 "11128" 这种反探测串同样致命。
 		if r, ok := m["reasoning"].(string); ok {
-			if s := sanitizeTextScoped(r, false); s != r {
+			if s := scrubInjectedIdentity(sanitizeTextScoped(r, false)); s != r {
 				m["reasoning"] = s
 				changed = true
 			}

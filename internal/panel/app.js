@@ -14,8 +14,6 @@ let reqEntries = [];
 let usDim = 'account', usCreditDim = 'account', usSort = 'total';
 let usageData = null;
 let reqRangeState = null; // 请求记录的时间范围（用量页的见 trangeState）
-let tokFilter = { q: '', state: '', sort: 'created' }; // 令牌列表的搜索/状态筛选/排序
-let tokAll = []; // 最近一次拉取的令牌全集（筛选在前端做，翻页/筛选不重新请求）
 
 const $ = id => document.getElementById(id);
 
@@ -41,18 +39,12 @@ $('btnTheme').onclick = () => {
 applyTheme();
 
 /* ── 请求 ─────────────────────────────────────────────────────────── */
-/* 前后端分离支持：默认同源 /panel/api；独立部署时可注入
-   window.WB2A_API_BASE（例如 https://api.example.com/panel/api）。 */
-const API_BASE = (function () {
-  const v = (typeof window !== 'undefined' && window.WB2A_API_BASE) || '/panel/api';
-  return String(v).replace(/\/+$/, '');
-})();
 async function api(path, opts = {}) {
   const h = Object.assign({}, opts.headers || {});
   const k = localStorage.getItem(LS_KEY);
   if (k) h['Authorization'] = 'Bearer ' + k;
   if (opts.body) h['Content-Type'] = 'application/json';
-  const r = await fetch(API_BASE + '/' + path, Object.assign({}, opts, { headers: h }));
+  const r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h }));
   if (r.status === 401) { openKey(); throw new Error('密钥无效或未填写'); }
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
@@ -347,18 +339,10 @@ $('keyForm').addEventListener('submit', e => e.preventDefault());
    是因为 go() 的初始调用就会触发首页卡片的渲染，必须先于它就位。 */
 let lastPackages = null;
 let lastPackagesAt = 0;
-let lastOverviewSig = '';             // 上次 overview 的到期快照指纹：变了就作废逐包明细缓存
 let expFetching = false;                       // 到期卡片在途标记（防重复打上游）
 const EXP_FRESH_MS = 2 * 60 * 1000;            // 缓存新鲜窗口：2 分钟内复用
 
-// expSnapshotSig 生成「到期快照指纹」：余额/快过期积分/最早到期批次任一变化都会
-// 改变指纹，用于判断逐包明细缓存是否已经与池状态脱节（见 renderOverview）。
-function expSnapshotSig(d) {
-  const list = (d && d.accounts) || [];
-  return list.map(a => [a.uid, a.credits, a.credits_expiring, a.credits_earliest_expiry, a.credits_earliest_remaining].join(':')).join('|');
-}
-
-const TITLES = { accounts: '账号池', dashboard: '仪表盘', tokens: '令牌', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志', qqbot: 'QQ bot' };
+const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志' };
 function go(v) {
   view = v;
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
@@ -367,10 +351,8 @@ function go(v) {
   if (v === 'models' && !$('mdBody').children.length) loadModels();
   if (v === 'config') loadConfig();
   if (v === 'logs') loadLogs();
+  if (v === 'logs') loadRepairMemory();
   if (v === 'usage') loadUsage();
-  if (v === 'dashboard') loadDashboard();
-  if (v === 'tokens') loadTokens();
-  if (v === 'qqbot') loadQQBot();
   if (v === 'packages') loadPackages();
   // 到期提醒卡片：默认可见，进页面即用 overview 快照渲染（零上游请求，随首页统计
   // 每轮刷新）。不再「打开账号池就打上游」——逐账号实时查在账号多时会卡死面板。
@@ -389,21 +371,8 @@ setTimeout(() => {
   go(hash in TITLES ? hash : 'accounts');
 }, 0);
 
-/* 监听 hashchange：此前只在启动时读一次 hash，于是浏览器前进/后退、外部脚本
-   改 location.hash 都不会切视图（实测：ego/Playwright 里 goto('#dashboard')
-   停在原视图不动）。这里补上监听，并忽略未知 hash（回落账号池）。 */
-addEventListener('hashchange', () => {
-  const h = (location.hash || '#accounts').slice(1);
-  if (!(h in TITLES)) return;
-  if (typeof view === 'string' && view === h) return;
-  go(h);
-});
-
 /* ── 账号池 ───────────────────────────────────────────────────────── */
 function renderAccounts(list) {
-  // 脏数据防御：一条 null/非对象就足以让整个账号池视图白屏（实测）。
-  // 面板是运维入口，"渲染不出来"比"少一行"严重得多，所以这里直接过滤。
-  list = (Array.isArray(list) ? list : []).filter((x) => x && typeof x === 'object');
   const tb = $('accBody');
   if (!list.length) {
     tb.innerHTML = '<tr><td colspan="9"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 WorkBuddy 账号</div></td></tr>';
@@ -492,7 +461,6 @@ function renderAccounts(list) {
 // renderModelLocks 模型锁池：哪些模型不能用、锁了几个号、还要锁多久。
 // 后端 model_locks 已按「整池不可用 → 没号可用 → 部分限流」排好序，这里只做展示。
 function renderModelLocks(rows) {
-  rows = (Array.isArray(rows) ? rows : []).filter((x) => x && typeof x === 'object');
   const tb = $('mlBody');
   if (!tb) return;
   const note = $('mlNote');
@@ -545,13 +513,17 @@ async function loadOverview(quiet) {
     $('navRedis').textContent = d.redis_mode === 'upstash' ? 'Redis 镜像' : '本地内存';
     // 提示词降级（degrade_active）：降级期出站 system prompt 已被**静默**换成中性提示词，
     // 客户端只表现为「模型变笨了」。不显式提示的话这类故障只能靠人猜，所以这里必须亮出来。
-    if ($('accDegradeRow')) {
-      $('accDegradeRow').hidden = !d.degrade_active;
-      if (d.degrade_active && $('accDegrade')) {
+    // 现在降级是**按作用域**（域 + system 指纹段 + 短 TTL），所以要带出「几段」，
+    // 而不是只显示一个全局倒计时——否则运维分不清「一个客户端的指纹」与「整个域被封」。
+    if ($('navDegradeRow')) {
+      $('navDegradeRow').style.display = d.degrade_active ? '' : 'none';
+      if (d.degrade_active && $('navDegrade')) {
+        const scopes = d.degrade_scopes || [];
         const until = d.degrade_until ? new Date(d.degrade_until) : null;
-        const when = until && !isNaN(until) ? until.toLocaleString('zh-CN', { hour12: false }) : '次日 00:00';
-        $('accDegrade').textContent = '提示词降级中 · 至 ' + when;
-        if ($('accDegradeNote')) $('accDegradeNote').textContent = '降级期出站 system prompt 已被静默换成中性提示词；下方带「降权」标记的账号不参与选号';
+        const when = until && !isNaN(until) ? until.toLocaleString('zh-CN', { hour12: false }) : '到期自动恢复';
+        const realmWide = scopes.some((s) => s && s.realm_wide);
+        const label = scopes.length > 1 ? '（' + scopes.length + ' 段）' : '';
+        $('navDegrade').textContent = '提示词降级中' + label + (realmWide ? ' · 全域兜底' : '') + ' · 至 ' + when;
       }
     }
     $('navState').textContent = d.healthy > 0 ? '服务正常' : (d.total ? '无可用账号' : '待添加账号');
@@ -561,20 +533,10 @@ async function loadOverview(quiet) {
     const up = Math.floor(d.uptime_sec);
     $('subMeta').textContent = '运行 ' + (up >= 86400 ? Math.floor(up / 86400) + ' 天 ' : '') + Math.floor(up % 86400 / 3600) + ' 时 ' + Math.floor(up % 3600 / 60) + ' 分';
     renderAccounts(d.accounts || []);
+    renderModelLocks(d.model_locks);
     // 到期卡片跟随首页统计同步刷新（用同一份响应里的到期快照，不额外发请求）。
-    // 逐包明细缓存只在「快照没变且未过期」时保留——否则签到/刷新后余额或到期
-    // 数字已经变了，卡片却还停在旧的「检查」结果上，这正是「到期提醒刷新不一致」
-    // 的根因（此前是 !lastPackages 才渲染，点过一次检查就再也不更新了）。
-    if ($('expBox')) {
-      const sig = expSnapshotSig(d);
-      const changed = lastOverviewSig && sig !== lastOverviewSig;
-      lastOverviewSig = sig;
-      if (lastPackages && (changed || Date.now() - lastPackagesAt > EXP_FRESH_MS)) {
-        lastPackages = null;
-        lastPackagesAt = 0;
-      }
-      if (!lastPackages) renderExpirySnapshot(d);
-    }
+    // 已有逐包明细缓存时不再覆盖——明细信息量更大，别把它降级成快照。
+    if ($('expBox') && !lastPackages) renderExpirySnapshot(d);
   } catch (e) { if (!quiet) toast(e.message, 'err'); }
 }
 
@@ -683,14 +645,14 @@ function rateCell(m) {
 
 async function loadModels() {
   const tb = $('mdBody');
-  tb.innerHTML = '<tr><td colspan="8"><div class="empty">正在向上游查询…</div></td></tr>';
+  tb.innerHTML = '<tr><td colspan="7"><div class="empty">正在向上游查询…</div></td></tr>';
   try {
     // 探测数据是可选增强：拉取失败不影响模型列表本身
     const [d, pr] = await Promise.all([api('models'), api('model_probes').catch(() => ({}))]);
     mdAll = d.models || [];
     mdProbes = pr.probes || {};
     if (!mdAll.length) {
-      tb.innerHTML = '<tr><td colspan="8"><div class="empty">上游未返回模型</div></td></tr>';
+      tb.innerHTML = '<tr><td colspan="7"><div class="empty">上游未返回模型</div></td></tr>';
       $('mdCount').textContent = '';
       $('mdNote').textContent = '上游未返回模型';
       return;
@@ -703,7 +665,7 @@ async function loadModels() {
     renderModels();
   } catch (e) {
     mdAll = [];
-    tb.innerHTML = '<tr><td colspan="8"><div class="empty">' + esc(e.message) + '</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="7"><div class="empty">' + esc(e.message) + '</div></td></tr>';
     $('mdCount').textContent = '';
   }
 }
@@ -791,7 +753,7 @@ function renderModels() {
   const tb = $('mdBody');
   const list = mdSortList(mdAll.filter(m => mdMatch(m)));
   if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="8"><div class="empty">没有符合当前筛选条件的模型</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="7"><div class="empty">没有符合当前筛选条件的模型</div></td></tr>';
   } else {
     tb.innerHTML = list.map(m => mdRowHtml(m, mdProbeOf(m.id))).join('');
   }
@@ -1271,6 +1233,83 @@ $('btnRefresh').onclick = async () => {
   if (view === 'logs') loadLogs();
 };
 
+/* 一键恢复：清除全部降级作用域。
+   降级是"猜测性地把出站 system 换成中性提示词"，人工确认上游已放行（或换掉了触发
+   指纹）之后应当能立刻复位——此前只能重启进程。 */
+if ($('navDegradeClear')) {
+  $('navDegradeClear').onclick = async (ev) => {
+    ev.stopPropagation();
+    const b = $('navDegradeClear');
+    b.disabled = true;
+    try {
+      const r = await api('degrade/clear', { method: 'POST', body: JSON.stringify({}) });
+      toast('已清除 ' + (r.cleared || 0) + ' 个降级作用域', 'ok');
+      await loadOverview(true);
+    } catch (e) { toast('清除失败：' + e.message, 'err'); }
+    finally { b.disabled = false; }
+  };
+}
+
+/* ── 修复记忆（11-128 保真修复阶梯）──────────────────────────────────
+   auto：某一段 system 指纹在某一级救回成功后自动入库，命中预置阈值后下一次请求
+   直接在首次出站就套用该级（省掉一次必然的 400）。
+   manual：按离线二分（internal/probe/probe_repair.go）的结论手工灌库。
+   两件事都不要静默：来源、命中次数、最近时刻都摆出来，否则"为什么这次的提示词
+   和平时不一样"永远查不到根。 */
+const REPAIR_LEVEL_LABEL = { 2: 'L2 拆句', 3: 'L3 搬家', 4: 'L4 中性提示词' };
+async function loadRepairMemory() {
+  const box = $('repairTable');
+  if (!box) return;
+  try {
+    const d = await api('repair/memory');
+    const entries = d.entries || [];
+    const rows = entries.map((e) =>
+      '<tr><td>' + esc(e.realm || '') + '</td>' +
+      '<td><code>' + esc(e.seg || '') + '</code></td>' +
+      '<td>' + esc(REPAIR_LEVEL_LABEL[e.level] || ('L' + e.level)) + '</td>' +
+      '<td class="num">' + (e.hits || 0) + '</td>' +
+      '<td>' + (e.source === 'manual' ? '人工' : '自动') + '</td>' +
+      '<td>' + esc(e.note || '') + '</td>' +
+      '<td>' + esc(fmtLocalDateTime(new Date(e.last || 0).getTime())) + '</td>' +
+      '<td><button class="xs" data-repair-del="1" data-realm="' + esc(e.realm || '') +
+      '" data-seg="' + esc(e.seg || '') + '">删除</button></td></tr>').join('');
+    box.innerHTML = rows
+      ? '<table class="acc"><thead><tr><th>域</th><th>段指纹</th><th>级别</th>' +
+        '<th class="num">命中</th><th>来源</th><th>备注</th><th>最近</th><th></th></tr></thead>' +
+        '<tbody>' + rows + '</tbody></table>'
+      : '<p class="note" style="padding:10px">还没有修复记忆：某段在阶梯中救回成功后会自动入库。</p>';
+    if ($('repairNote')) $('repairNote').textContent = entries.length + ' 条';
+  } catch (e) {
+    box.innerHTML = '<p class="note" style="padding:10px">' + esc(e.message) + '</p>';
+  }
+}
+if ($('btnRepairRefresh')) $('btnRepairRefresh').onclick = loadRepairMemory;
+if ($('btnRepairAdd')) $('btnRepairAdd').onclick = async () => {
+  const realm = ($('repairRealm').value || '').trim();
+  const seg = ($('repairSeg').value || '').trim();
+  const level = Number(($('repairLevel') || {}).value || 2);
+  const note = ($('repairNoteInput').value || '').trim();
+  if (!realm || !seg) { toast('域与段指纹都必填（段指纹见 /status 的 degrade_scopes 或请求日志的 repair=L2:<seg>）', 'err'); return; }
+  try {
+    await api('repair/memory', { method: 'POST', body: JSON.stringify({ realm, seg, level, note }) });
+    toast('已灌库：' + realm + ' / ' + seg + ' → ' + (REPAIR_LEVEL_LABEL[level] || level), 'ok');
+    $('repairSeg').value = ''; $('repairNoteInput').value = '';
+    loadRepairMemory();
+  } catch (e) { toast('灌库失败：' + e.message, 'err'); }
+};
+if ($('repairTable')) $('repairTable').addEventListener('click', async (ev) => {
+  const btn = ev.target.closest('button[data-repair-del]');
+  if (!btn) return;
+  const realm = btn.dataset.realm || '', seg = btn.dataset.seg || '';
+  if (!realm || !seg) return;
+  btn.disabled = true;
+  try {
+    await api('repair/memory?realm=' + encodeURIComponent(realm) + '&seg=' + encodeURIComponent(seg), { method: 'DELETE' });
+    toast('已删除 ' + realm + ' / ' + seg, 'ok');
+    loadRepairMemory();
+  } catch (e) { toast('删除失败：' + e.message, 'err'); btn.disabled = false; }
+});
+
 /* ── 轮询 ─────────────────────────────────────────────────────────── */
 function refreshVisible() {
   if (view === 'accounts') loadOverview(true);
@@ -1313,6 +1352,7 @@ const AUTO_TASKS = {
   'black_cat': '夜猫子：23:00–08:00 窗口内 glm-5.2 对话补足（窗口外提示等 23 点排程）',
   'Expert_lighthouse': '真实轻量云专家召唤+使用链（真实对话 requestId，两账号实测点亮）',
   'skill_1': '真实对话 + skill_info 技能加载事件（实测点亮）',
+  'skill_share': '技能详情页分享埋点链（技能详情→分享→渠道成功，客户端逆向口径，待实测）',
   'school_season': '校园日（小程序口径）：accept → mini 对话+activityId 上报 → 领奖（+100c+5e）',
   'Sequential_Tasks_1': '小程序首对话（小程序口径）：accept → mini 对话上报 → 领奖（+100c+5e）',
   'Sequential_Tasks_2': '小程序选专家对话（小程序口径）：市场专家 id → accept → expert_actual_use 上报 → 领奖（+200c+5e）',
@@ -1762,9 +1802,7 @@ function qrowHTML(it) {
   const isSchool = it.kind === 'school';
   const title = isSchool ? '开学季闭环' : (GROWTH_TITLES[it.code] || it.code);
   const dotCls = it.status === 'scan' ? 'wait' : it.status === 'running' ? 'run' : it.status === 'error' ? 'err' : it.status === 'skipped' ? 'skip' : it.status === 'done' ? 'done' : 'wait';
-  // status 缺失时回 '—' 而不是字面 undefined：脏数据不该以 "undefined" 出现在
-  // 运维界面上（实测缺字段时这里会渲染成 undefined）。
-  const stWord = it.status === 'scan' ? '待执行' : (ST_WORDS[it.status] || it.status || '—');
+  const stWord = it.status === 'scan' ? '待执行' : (ST_WORDS[it.status] || it.status);
   return '<div class="qrow" title="' + esc(it.message || '') + '">' +
     '<span class="code">' + esc(it.code) + '</span>' +
     '<span class="name"><span class="t">' + esc(title) + '</span>' + (isSchool ? '<span class="tag mute">开学季</span>' : '') + '</span>' +
@@ -1774,11 +1812,6 @@ function qrowHTML(it) {
     '</div>';
 }
 function renderQueue(groups, progress, emptyTitle, emptyDesc) {
-  // 兜底：groups 可能是 null，group.items 可能缺（后端换了字段/部分失败）。
-  // 缺 items 时按空组渲染，不要让整个任务中心白屏。
-  groups = (Array.isArray(groups) ? groups : []).filter((g) => g && typeof g === 'object')
-    .map((g) => Object.assign({}, g, { rows: Array.isArray(g.rows) ? g.rows : [] }));
-  progress = progress || {};
   const empty = $('tcEmpty'), list = $('qcList');
   if (!groups.length) {
     empty.style.display = '';
@@ -2066,7 +2099,7 @@ function renderCreditDim() {
         '<td class="num">' + fmtCreditRatio(row.credits_per_1m_tokens, row.credit_samples, row.credit_tokens) + '</td>' +
         '<td class="num">' + cacheRateCell(row.cache_hit_tokens, row.cache_miss_tokens) + '</td>' +
         '</tr>';
-    }).join('') || '<tr><td colspan="8" class="empty">' + empty + '</td></tr>';
+    }).join('') || '<tr><td colspan="7" class="empty">' + empty + '</td></tr>';
   }
   $('usCreditTabs').innerHTML = usTabsHtml([['account', '按账号'], ['model', '按模型']], usCreditDim, {
     account: (d.credit_by_account || []).length,
@@ -2379,7 +2412,7 @@ async function loadUsage() {
     $('usDimTabs').innerHTML = usTabsHtml(US_DIM_TABS, usDim, null);
     $('usCreditTabs').innerHTML = usTabsHtml([['account', '按账号'], ['model', '按模型']], usCreditDim, null);
     $('usDimBody').innerHTML = '<tr><td colspan="10" class="empty">读取用量失败</td></tr>';
-    $('usCreditBody').innerHTML = '<tr><td colspan="8" class="empty">读取用量失败</td></tr>';
+    $('usCreditBody').innerHTML = '<tr><td colspan="7" class="empty">读取用量失败</td></tr>';
   }
 }
 
@@ -2720,7 +2753,7 @@ function renderPackages(d, detailLimit) {
       '</tr>';
     };
     const groupSummary = (group, label, count, size, remain) =>
-      '<tr class="pk-group-summary"><td colspan="8"><button type="button" class="pk-group-toggle"' +
+      '<tr class="pk-group-summary"><td colspan="7"><button type="button" class="pk-group-toggle"' +
       ' data-pk-group="' + group + '" data-count="' + count + '" data-size="' + size +
       '" data-remain="' + remain + '" aria-expanded="false">' + label + '，展开</button></td></tr>';
     const rows = groups.visible.map(p => rowOf(p, '')).join('');
@@ -3051,1655 +3084,3 @@ if ($('btnExp')) $('btnExp').onclick = () => loadExpiry(true);
 
 // 「刷新」始终实时查（显式 force，不依赖事件对象真值）
 if ($('btnPk')) $('btnPk').onclick = () => loadPackages(true);
-
-
-/* ── 仪表盘：在途流量与积分消耗 ─────────────────────────────────────
-   数据全部来自既有接口，纯前端聚合（不新增后端端点）：
-     overview          → 账号在途/积分/健康计数
-     request_metrics   → 全局在途、成功率、平均耗时、recent[]（逐请求元数据）
-     usage?hours=24    → 今日累计积分与请求量
-   recent[] 里带 credit 与 time，按分钟分桶就能画出「每分钟消耗多少积分」，
-   这是唯一能反映"此刻正在烧多少积分"的数据源（usage 只按小时聚合）。 */
-
-
-// ── 美术方向预设（三版结构性不同的氛围，运行时可切：window.__flowStyle）──
-//
-// 差异不只在配色，而是整套质感：背景构成（极光/网格/纸纹）、描边策略
-// （柔和发光/硬边霓虹/水墨晕染）、粒子形态（彗尾/电火花/火星）。
-const FLOW_STYLES = {
-  aurora: {
-    name: '深空极光',
-    bgTop: '#0d1226', bgBot: '#070912',
-    aurora: ['rgba(96,144,255,0.16)', 'rgba(132,86,224,0.13)', 'rgba(40,200,220,0.07)'],
-    acc: { core: '#e8f0ff', mid: '#5f86f5', edge: '#26409e' },
-    mod: { core: '#dcfff5', mid: '#31d6a8', edge: '#0c7f68' },
-    edge: [[128, 168, 255], [64, 232, 184]],
-    part: [158, 205, 255], hot: [255, 190, 112],
-    ring: '120,165,255', glow: 1.0, grain: 0.055, vignette: 0.55, dashes: true,
-  },
-  neon: {
-    name: '霓虹电路',
-    bgTop: '#05070d', bgBot: '#010204',
-    aurora: ['rgba(0,210,255,0.12)', 'rgba(255,0,170,0.10)', 'rgba(0,255,180,0.05)'],
-    acc: { core: '#f2feff', mid: '#22c8ff', edge: '#075b85' },
-    mod: { core: '#fff2fb', mid: '#ff3fb0', edge: '#7d1057' },
-    edge: [[46, 224, 255], [255, 64, 178]],
-    part: [130, 245, 255], hot: [255, 226, 96],
-    ring: '0,215,255', glow: 1.25, grain: 0.02, vignette: 0.68, dashes: true,
-  },
-  ink: {
-    name: '水墨鎏金',
-    bgTop: '#191410', bgBot: '#0b0907',
-    aurora: ['rgba(255,196,104,0.13)', 'rgba(168,126,64,0.10)', 'rgba(90,60,30,0.10)'],
-    acc: { core: '#fff6e2', mid: '#e2b463', edge: '#7d5a1e' },
-    mod: { core: '#fff8ec', mid: '#c98b3f', edge: '#5f3a12' },
-    edge: [[244, 206, 138], [176, 118, 58]],
-    part: [255, 228, 176], hot: [255, 146, 86],
-    ring: '255,200,124', glow: 0.85, grain: 0.10, vignette: 0.62, dashes: false,
-  },
-};
-// 运行时可通过 window.__flowStyle = 'neon' 切换（出多版对比图用），默认 aurora
-function flowStyle() {
-  const k = (typeof window !== 'undefined' && window.__flowStyle) || 'aurora';
-  return FLOW_STYLES[k] || FLOW_STYLES.aurora;
-}
-
-// ── 积分流向：悬浮球 + 粒子流 + 汇聚吸收 ─────────────────────────────────────
-//
-// 四个效果一次画全：
-//   悬浮：球按弹簧回到锚点，再叠一层极慢正弦漂移，整场轻微呼吸；
-//   粒子：沿贝塞尔曲线从账号飞向模型，带解析式拖尾（不靠半透明擦除，透明背景才干净）；
-//   流动：吐粒子速率 ∝ 该组合的积分消耗，越快越密；最近一分钟活跃的粒子是琥珀色；
-//   汇聚：粒子在 t>0.82 加速并缩向球心，抵达时触发一圈扩散光环（吸收脉冲），
-//         目标球同时被"喂亮"一下——这就是"钱被模型吃掉"的视觉。
-// 纯 canvas，单 RAF；离开视图或页面隐藏即停。
-const FLOW_WINDOW_MS = 5 * 60 * 1000;
-const FLOW_MAX_ACCS = 6;
-const FLOW_MAX_MODELS = 5;
-const FLOW_MAX_PARTICLES = 420;
-
-let flowAnim = null; // { raf, cv, ctx, w, h, dpr, nodes, edges, parts, pulses, dust, hover, last }
-
-function flowModelLabel(m) {
-  return String(m || '未知').replace(/^(cn|global):/, '');
-}
-
-// 聚合近 5 分钟的 request_logs：谁 × 哪个模型 × 烧了多少
-function flowAggregate(ov, logs) {
-  const entries = Array.isArray(logs.entries) ? logs.entries : (Array.isArray(logs) ? logs : []);
-  const now = Date.now();
-  const win = entries.filter(e => {
-    const t = Date.parse(e.time);
-    return Number.isFinite(t) && now - t <= FLOW_WINDOW_MS;
-  });
-
-  const accMeta = new Map();
-  for (const s of (ov.accounts || [])) {
-    accMeta.set(s.uid, { name: s.nickname || (s.uid || '').slice(0, 8), inFlight: Number(s.in_flight) || 0 });
-  }
-
-  const cell = new Map();
-  const accSum = new Map();
-  const modSum = new Map();
-  let total = 0;
-  for (const e of win) {
-    const acc = e.account || '(未知)';
-    const mod = flowModelLabel(e.model);
-    const credit = Number(e.credit) || 0;
-    const t = Date.parse(e.time) || 0;
-    const k = acc + '\u0000' + mod;
-    const cur = cell.get(k) || { credit: 0, reqs: 0, last: 0 };
-    cur.credit += credit; cur.reqs += 1; cur.last = Math.max(cur.last, t);
-    cell.set(k, cur);
-    accSum.set(acc, (accSum.get(acc) || 0) + credit);
-    modSum.set(mod, (modSum.get(mod) || 0) + credit);
-    total += credit;
-  }
-
-  const accs = [...accSum.entries()].sort((x, y) => y[1] - x[1]).slice(0, FLOW_MAX_ACCS);
-  const mods = [...modSum.entries()].sort((x, y) => y[1] - x[1]).slice(0, FLOW_MAX_MODELS);
-  return { win, cell, accSum, modSum, accs, mods, accMeta, total };
-}
-
-function flowStop() {
-  if (flowAnim && flowAnim.raf) cancelAnimationFrame(flowAnim.raf);
-  if (flowAnim && flowAnim.onMove && flowAnim.cv) {
-    flowAnim.cv.removeEventListener('mousemove', flowAnim.onMove);
-    flowAnim.cv.removeEventListener('mouseleave', flowAnim.onLeave);
-  }
-  flowAnim = null;
-}
-
-function renderFlowMatrix(ov, logs) {
-  const box = $('flowMatrix');
-  if (!box) return;
-  const agg = flowAggregate(ov, logs);
-
-  const rate = $('flowRate');
-  const note = $('flowNote');
-  if (rate) rate.textContent = agg.total > 0 ? '流出 ' + agg.total.toFixed(2) + ' 分 / 5 分钟' : '窗口内无消耗';
-  if (note) note.textContent = agg.win.length ? agg.win.length + ' 条请求 · 动画持续，数据手动刷新' : '近 5 分钟没有请求';
-
-  if (!agg.win.length || !agg.accs.length || !agg.mods.length) {
-    flowStop();
-    box.innerHTML = '<div class="fm-empty">近 5 分钟没有请求，粒子还没起飞。有流量后点右上角「刷新」即可点亮（不再自动轮询）。</div>';
-    return;
-  }
-  // 拓扑不变时只更新数值、不重建状态：重建会把在飞的粒子清空，
-  // 永远走不到 t=1（看不到"汇聚吸收"），画面也会闪一下。
-  // 窗口尺寸变了就重建：canvas 的 backing store 只在创建时设定，拉伸窗口后
-  // 不重建会变模糊/裁切（原来没处理，是"切换分辨率后图糊掉"的根因）。
-  const widthChanged = flowAnim && flowAnim.cv && Math.abs((flowAnim.cv.clientWidth || 0) - flowAnim.w) > 8;
-  if (flowAnim && flowAnim.box === box && !widthChanged && flowAnim.sig === flowSignature(agg)) {
-    flowAnimApplyData(agg);
-    return;
-  }
-  flowAnimStart(box, agg);
-}
-
-function flowSignature(agg) {
-  return agg.accs.map(x => x[0]).join('|') + '//' + agg.mods.map(x => x[0]).join('|');
-}
-
-// flowAnimApplyData 只刷新数值/边权重，保留在飞的粒子与脉冲。
-function flowAnimApplyData(agg) {
-  const st = flowAnim;
-  if (!st) return;
-  const maxAcc = Math.max(...agg.accs.map(x => x[1]), 0.0001);
-  const maxMod = Math.max(...agg.mods.map(x => x[1]), 0.0001);
-  for (const [uid, sum] of agg.accs) {
-    const n = st.byId.get('acc:' + uid);
-    if (n) { n.value = sum; n.r = 10 + 20 * Math.sqrt(sum / maxAcc); }
-  }
-  for (const [mod, sum] of agg.mods) {
-    const n = st.byId.get('model:' + mod);
-    if (n) { n.value = sum; n.r = 9 + 17 * Math.sqrt(sum / maxMod); }
-  }
-  const edges = [];
-  for (const [k, v] of agg.cell.entries()) {
-    const [acc, mod] = k.split('\u0000');
-    const an = st.byId.get('acc:' + acc);
-    const mn = st.byId.get('model:' + mod);
-    if (!an || !mn || v.credit <= 0) continue;
-    edges.push({ a: an, m: mn, credit: v.credit, reqs: v.reqs, last: v.last, acc: 0 });
-  }
-  const maxEdge = Math.max(...edges.map(e => e.credit), 0.0001);
-  for (const e of edges) e.w = e.credit / maxEdge;
-  st.edges = edges;
-  // 在飞的粒子还引用旧 edge 对象，把目标换成同 id 的新边，避免它们飞到已废弃的引用上
-  for (const pt of st.parts) {
-    const ne = edges.find(x => x.a.id === pt.e.a.id && x.m.id === pt.e.m.id);
-    if (ne) pt.e = ne;
-  }
-  if (st.start) st.start(); // 停摆过（切后台/隐藏）就借这次刷新把循环拉起来
-}
-
-function flowAnimStart(box, agg) {
-  flowStop();
-  let cv = box.querySelector('canvas');
-  if (!cv) {
-    box.innerHTML = '';
-    cv = document.createElement('canvas');
-    cv.className = 'flow-canvas';
-    box.appendChild(cv);
-  }
-
-  const ctx = cv.getContext('2d');
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const w = cv.clientWidth || 640;
-  const h = Math.max(300, Math.min(420, Math.round(w * 0.5)));
-  cv.width = Math.round(w * dpr);
-  cv.height = Math.round(h * dpr);
-  cv.style.height = h + 'px';
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-  const S = flowStyle();
-  // 注意：Windows 上「关闭动画效果」会让 prefers-reduced-motion 命中，本机就是这种环境。
-  // reduce 不等于"完全静止"——降成 lite：粒子密度 1/3、去掉浮尘与颗粒噪点、悬浮幅度减半。
-  const reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-
-  // ── 节点 ──
-  const maxAcc = Math.max(...agg.accs.map(x => x[1]), 0.0001);
-  const maxMod = Math.max(...agg.mods.map(x => x[1]), 0.0001);
-  const nodes = [];
-  const slot = (n, i) => (h * (i + 1)) / (n + 1);
-  agg.accs.forEach(([uid, sum], i) => {
-    const meta = agg.accMeta.get(uid) || {};
-    nodes.push({
-      kind: 'acc', id: uid, label: meta.name || String(uid).slice(0, 8), value: sum,
-      running: (meta.inFlight || 0) > 0,
-      ax: w * 0.23, ay: slot(agg.accs.length, i),
-      x: w * 0.23, y: slot(agg.accs.length, i),
-      r: 10 + 20 * Math.sqrt(sum / maxAcc),
-      phase: Math.random() * Math.PI * 2, feed: 0,
-      // 待机动画：每个球一套独立节奏，避免整屏同步呼吸（那样像幻灯片）
-      idle: {
-        bobAmp: 2.2 + Math.random() * 2.6,      // 上下浮动幅度
-        bobSp: 0.55 + Math.random() * 0.55,     // 浮动速度
-        breathAmp: 0.03 + Math.random() * 0.035, // 呼吸缩放幅度
-        breathSp: 0.45 + Math.random() * 0.5,
-        orbitR: 1.5 + Math.random() * 0.7,      // 卫星轨道半径（×球半径）
-        orbitSp: 0.35 + Math.random() * 0.5,    // 卫星公转速度
-        orbitTilt: Math.random() * Math.PI,     // 轨道倾角
-        sweepSp: 0.22 + Math.random() * 0.3,    // 高光扫过速度
-        sweepPh: Math.random() * Math.PI * 2,
-      },
-    });
-  });
-  agg.mods.forEach(([mod, sum], i) => {
-    nodes.push({
-      kind: 'model', id: mod, label: mod, value: sum, running: false,
-      ax: w * 0.77, ay: slot(agg.mods.length, i),
-      x: w * 0.77, y: slot(agg.mods.length, i),
-      r: 9 + 17 * Math.sqrt(sum / maxMod),
-      phase: Math.random() * Math.PI * 2, feed: 0,
-      idle: {
-        bobAmp: 1.8 + Math.random() * 2.2,
-        bobSp: 0.5 + Math.random() * 0.6,
-        breathAmp: 0.025 + Math.random() * 0.04,
-        breathSp: 0.4 + Math.random() * 0.55,
-        orbitR: 1.45 + Math.random() * 0.65,
-        orbitSp: -0.3 - Math.random() * 0.5,    // 模型侧反向公转，左右有对位差
-        orbitTilt: Math.random() * Math.PI,
-        sweepSp: 0.2 + Math.random() * 0.28,
-        sweepPh: Math.random() * Math.PI * 2,
-      },
-    });
-  });
-  const byId = new Map(nodes.map(n => [n.kind + ':' + n.id, n]));
-
-  const edges = [];
-  for (const [k, v] of agg.cell.entries()) {
-    const [acc, mod] = k.split('\u0000');
-    const an = byId.get('acc:' + acc);
-    const mn = byId.get('model:' + mod);
-    if (!an || !mn || v.credit <= 0) continue;
-    edges.push({ a: an, m: mn, credit: v.credit, reqs: v.reqs, last: v.last, acc: 0 });
-  }
-  const maxEdge = Math.max(...edges.map(e => e.credit), 0.0001);
-  for (const e of edges) e.w = e.credit / maxEdge;
-
-  // ── 浮尘：三层视差（近层大而亮、远层小而暗），营造景深 ──
-  const dust = [];
-  const layers = [{ n: 18, r: [1.4, 2.6], a: [0.10, 0.20], sp: 1.0 },
-                  { n: 20, r: [0.9, 1.6], a: [0.06, 0.12], sp: 0.6 },
-                  { n: 26, r: [0.5, 0.9], a: [0.03, 0.07], sp: 0.32 }];
-  for (const L of layers) {
-    for (let i = 0; i < L.n; i++) {
-      dust.push({
-        x: Math.random() * w, y: Math.random() * h,
-        r: L.r[0] + Math.random() * (L.r[1] - L.r[0]),
-        a: L.a[0] + Math.random() * (L.a[1] - L.a[0]),
-        vx: (Math.random() - 0.5) * 8 * L.sp, vy: (-2 - Math.random() * 6) * L.sp,
-        tw: Math.random() * Math.PI * 2,
-      });
-    }
-  }
-
-  // ── 星空图层：预渲染一次（静态星 + 银河带 + 亮星十字芒），逐帧只做位移贴图 ──
-  // 为什么预渲染：每帧画 1000 颗星太贵；星点位置本来就不需要变，只有"闪烁"需要动态，
-  // 所以静态层一次画好，动态闪烁星单独少量绘制。
-  const starLayer = document.createElement('canvas');
-  starLayer.width = Math.round(w * dpr);
-  starLayer.height = Math.round(h * dpr);
-  {
-    const sx = starLayer.getContext('2d');
-    sx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    sx.clearRect(0, 0, w, h);
-
-    // 银河带：沿一条斜带撒密星，并用极淡的雾把带子"糊"出来
-    const bandA = -0.32, bandB = h * 0.62;
-    const bandGlow = sx.createLinearGradient(0, bandB - h * 0.22, w, bandB + h * 0.22);
-    bandGlow.addColorStop(0, 'rgba(120,150,255,0)');
-    bandGlow.addColorStop(0.45, 'rgba(140,165,255,0.055)');
-    bandGlow.addColorStop(0.55, 'rgba(170,150,255,0.05)');
-    bandGlow.addColorStop(1, 'rgba(120,150,255,0)');
-    sx.fillStyle = bandGlow;
-    sx.save();
-    sx.translate(w / 2, bandB);
-    sx.rotate(bandA);
-    sx.fillRect(-w, -h * 0.16, w * 2, h * 0.32);
-    sx.restore();
-
-    const rnd = (a2, b2) => a2 + Math.random() * (b2 - a2);
-    // 银河带内的密集微星
-    for (let i = 0; i < 620; i++) {
-      const u = Math.random() * w * 1.4 - w * 0.2;
-      const v = (Math.random() + Math.random() - 1) * h * 0.16;   // 近似正态，向带中心聚
-      const x = u;
-      const y = bandB + Math.tan(bandA) * (u - w / 2) + v;
-      if (y < -4 || y > h + 4) continue;
-      const r = rnd(0.25, 0.85);
-      const al = rnd(0.10, 0.45);
-      sx.beginPath();
-      sx.arc(x, y, r, 0, Math.PI * 2);
-      sx.fillStyle = 'rgba(' + (200 + (Math.random() * 55 | 0)) + ',' + (210 + (Math.random() * 45 | 0)) + ',255,' + al.toFixed(3) + ')';
-      sx.fill();
-    }
-
-    // 全场散星（含少量偏暖/偏青的，避免一片死蓝）
-    for (let i = 0; i < 260; i++) {
-      const x = Math.random() * w, y = Math.random() * h;
-      const r = rnd(0.3, 1.15);
-      const al = rnd(0.12, 0.6);
-      const hue = Math.random();
-      const col = hue < 0.12 ? '255,225,190' : hue < 0.28 ? '190,235,255' : '225,235,255';
-      sx.beginPath();
-      sx.arc(x, y, r, 0, Math.PI * 2);
-      sx.fillStyle = 'rgba(' + col + ',' + al.toFixed(3) + ')';
-      sx.fill();
-    }
-
-    // 亮星 + 十字星芒（数量少、半径大，作为视觉锚点）
-    for (let i = 0; i < 7; i++) {
-      const x = rnd(w * 0.06, w * 0.94), y = rnd(h * 0.08, h * 0.92);
-      const r = rnd(1.0, 1.9);
-      const halo = sx.createRadialGradient(x, y, 0, x, y, r * 9);
-      halo.addColorStop(0, 'rgba(255,255,255,0.55)');
-      halo.addColorStop(0.25, 'rgba(190,215,255,0.20)');
-      halo.addColorStop(1, 'rgba(150,180,255,0)');
-      sx.fillStyle = halo;
-      sx.beginPath(); sx.arc(x, y, r * 9, 0, Math.PI * 2); sx.fill();
-
-      sx.beginPath(); sx.arc(x, y, r, 0, Math.PI * 2);
-      sx.fillStyle = 'rgba(255,255,255,0.95)'; sx.fill();
-
-      const gl = r * 7;
-      sx.strokeStyle = 'rgba(230,240,255,0.30)';
-      sx.lineWidth = 0.9;
-      sx.beginPath();
-      sx.moveTo(x - gl, y); sx.lineTo(x + gl, y);
-      sx.moveTo(x, y - gl); sx.lineTo(x, y + gl);
-      sx.stroke();
-    }
-  }
-
-  // 近层星：更亮更大、视差更快。和远层叠在一起，缓慢移动时能看出层次差。
-  const starNear = document.createElement('canvas');
-  starNear.width = Math.round(w * dpr);
-  starNear.height = Math.round(h * dpr);
-  {
-    const nx = starNear.getContext('2d');
-    nx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    for (let i = 0; i < 64; i++) {
-      const x = Math.random() * w, y = Math.random() * h;
-      const r = 0.8 + Math.random() * 1.5;
-      const halo = nx.createRadialGradient(x, y, 0, x, y, r * 4.5);
-      halo.addColorStop(0, 'rgba(255,255,255,0.42)');
-      halo.addColorStop(1, 'rgba(200,220,255,0)');
-      nx.fillStyle = halo;
-      nx.beginPath(); nx.arc(x, y, r * 4.5, 0, Math.PI * 2); nx.fill();
-      nx.beginPath(); nx.arc(x, y, r, 0, Math.PI * 2);
-      nx.fillStyle = 'rgba(255,255,255,' + (0.55 + Math.random() * 0.4).toFixed(2) + ')';
-      nx.fill();
-    }
-  }
-
-  // 动态闪烁星（少量，逐帧改 alpha）
-  const twinkles = [];
-  for (let i = 0; i < 46; i++) {
-    twinkles.push({ x: Math.random() * w, y: Math.random() * h, r: 0.5 + Math.random() * 1.0,
-                    base: 0.25 + Math.random() * 0.45, sp: 0.6 + Math.random() * 2.2,
-                    ph: Math.random() * Math.PI * 2 });
-  }
-
-  // ── 胶片颗粒：预生成一次噪点瓦片，逐帧随机偏移贴上去（比每帧生成噪点便宜得多）──
-  const grainTiles = [];
-  for (let k = 0; k < 3; k++) {
-    const g = document.createElement('canvas');
-    g.width = g.height = 96;
-    const gx = g.getContext('2d');
-    const img = gx.createImageData(96, 96);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const v = 128 + (Math.random() - 0.5) * 255;
-      img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
-      img.data[i + 3] = 26;
-    }
-    gx.putImageData(img, 0, 0);
-    grainTiles.push(g);
-  }
-  const grainPatterns = grainTiles.map(g => ctx.createPattern(g, 'repeat'));
-
-  // ── 预渲染：静态背景 / 星云层 / 球体与光晕精灵 ──────────────────────────
-  // 性能要点：原来每帧要创建 5 个全屏径向渐变（星云）+ 每个球 3~4 个渐变 + clip 扫光，
-  // 60fps 下每帧几十次渐变分配 = 明显掉帧与 GC 抖动。改成"一次画好、逐帧贴图"：
-  //   bgBase   = 底色渐变 + 两层星场 + 暗角 + 颗粒（完全静态）
-  //   bgNebula = 四团星云（逐帧只改 globalAlpha 做呼吸，不再重画渐变）
-  //   halo* / orb* = 光晕与球体精灵（按半径缩放贴图，替代逐帧 createRadialGradient）
-  const makeLayer = () => {
-    const c = document.createElement('canvas');
-    c.width = Math.round(w * dpr);
-    c.height = Math.round(h * dpr);
-    const g = c.getContext('2d');
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return { c, g };
-  };
-
-  const bgBase = makeLayer();
-  {
-    const g = bgBase.g;
-    const bgg = g.createLinearGradient(0, 0, w * 0.35, h);
-    bgg.addColorStop(0, S.bgTop);
-    bgg.addColorStop(1, S.bgBot);
-    g.fillStyle = bgg;
-    g.fillRect(0, 0, w, h);
-    const vg = g.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.25, w / 2, h / 2, Math.max(w, h) * 0.78);
-    vg.addColorStop(0, 'rgba(0,0,0,0)');
-    vg.addColorStop(1, 'rgba(0,0,0,' + S.vignette + ')');
-    g.fillStyle = vg;
-    g.fillRect(0, 0, w, h);
-    if (grainPatterns && grainPatterns[0]) {
-      g.save();
-      g.globalAlpha = S.grain;
-      g.fillStyle = grainPatterns[0];
-      g.fillRect(0, 0, w, h);
-      g.restore();
-    }
-  }
-
-  const bgNebula = makeLayer();
-  {
-    const g = bgNebula.g;
-    g.globalCompositeOperation = 'lighter';
-    const blobs = [
-      { x: w * 0.30, y: h * 0.40, r: Math.max(w, h) * 0.60, c: S.aurora[0] },
-      { x: w * 0.74, y: h * 0.60, r: Math.max(w, h) * 0.52, c: S.aurora[1] },
-      { x: w * 0.50, y: h * 0.34, r: Math.max(w, h) * 0.42, c: S.aurora[2] },
-      { x: w * 0.20, y: h * 0.72, r: Math.max(w, h) * 0.34, c: S.aurora[0] },
-    ];
-    for (const b of blobs) {
-      const rg = g.createRadialGradient(b.x, b.y, 0, b.x, b.y, b.r);
-      rg.addColorStop(0, b.c);
-      rg.addColorStop(0.55, b.c.replace(/[\d.]+\)$/, '0.05)'));
-      rg.addColorStop(1, 'rgba(0,0,0,0)');
-      g.fillStyle = rg;
-      g.fillRect(0, 0, w, h);
-    }
-    // 中心核光
-    const core = g.createRadialGradient(w * 0.5, h * 0.5, 0, w * 0.5, h * 0.5, Math.max(w, h) * 0.30);
-    core.addColorStop(0, 'rgba(180,205,255,0.06)');
-    core.addColorStop(1, 'rgba(0,0,0,0)');
-    g.fillStyle = core;
-    g.fillRect(0, 0, w, h);
-  }
-
-  // 光晕精灵（256px，贴图缩放）：替代每帧 createRadialGradient
-  const makeHaloSprite = (rgb) => {
-    const size = 256;
-    const c = document.createElement('canvas');
-    c.width = c.height = size;
-    const g = c.getContext('2d');
-    const rg = g.createRadialGradient(size / 2, size / 2, size * 0.10, size / 2, size / 2, size / 2);
-    rg.addColorStop(0, 'rgba(' + rgb + ',0.30)');
-    rg.addColorStop(0.5, 'rgba(' + rgb + ',0.10)');
-    rg.addColorStop(1, 'rgba(' + rgb + ',0)');
-    g.fillStyle = rg;
-    g.fillRect(0, 0, size, size);
-    return c;
-  };
-  // 球体精灵（含高光与描边）：贴图缩放替代每帧 3 个渐变
-  const makeOrbSprite = (pal) => {
-    const size = 256;
-    const c = document.createElement('canvas');
-    c.width = c.height = size;
-    const g = c.getContext('2d');
-    const r = size * 0.44, cx = size / 2, cy = size / 2;
-    const rg = g.createRadialGradient(cx - r * 0.36, cy - r * 0.42, r * 0.10, cx, cy, r);
-    rg.addColorStop(0, pal.core);
-    rg.addColorStop(0.45, pal.mid);
-    rg.addColorStop(1, pal.edge);
-    g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.fillStyle = rg; g.fill();
-    // 顶部高光弧
-    g.beginPath();
-    g.arc(cx, cy, r * 0.82, -Math.PI * 0.78, -Math.PI * 0.24);
-    g.strokeStyle = 'rgba(255,255,255,0.30)';
-    g.lineWidth = Math.max(1.5, r * 0.09);
-    g.stroke();
-    // 描边
-    g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2);
-    g.strokeStyle = 'rgba(' + hexRGB(pal.core) + ',0.38)';
-    g.lineWidth = 1.4;
-    g.stroke();
-    return c;
-  };
-  const spriteHaloAcc = makeHaloSprite(hexRGB(S.acc.mid));
-  const spriteHaloMod = makeHaloSprite(hexRGB(S.mod.mid));
-  const spriteOrbAcc = makeOrbSprite(S.acc);
-  const spriteOrbMod = makeOrbSprite(S.mod);
-
-  flowAnim = {
-    raf: 0, cv, ctx, w, h, dpr, nodes, edges, parts: [], pulses: [], dust,
-    hover: null, last: performance.now(), reduceMotion, box, S,
-    sig: agg.accs.map(x => x[0]).join('|') + '//' + agg.mods.map(x => x[0]).join('|'),
-    byId, grainPatterns, starLayer, starNear, twinkles,
-    bgBase: bgBase.c, bgNebula: bgNebula.c, spriteHaloAcc, spriteHaloMod, spriteOrbAcc, spriteOrbMod,
-    meteor: { x: 0, y: 0, vx: 0, vy: 0, life: 0, next: 2.5 },
-  };
-
-  const onMove = (ev) => {
-    const st = flowAnim; if (!st) return;
-    const rect = cv.getBoundingClientRect();
-    const mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
-    let hit = null;
-    for (const n of st.nodes) {
-      if ((mx - n.x) ** 2 + (my - n.y) ** 2 <= (n.r + 12) ** 2) { hit = n; break; }
-    }
-    st.hover = hit;
-    cv.style.cursor = hit ? 'pointer' : 'default';
-  };
-  const onLeave = () => { if (flowAnim) flowAnim.hover = null; };
-  cv.addEventListener('mousemove', onMove);
-  cv.addEventListener('mouseleave', onLeave);
-  flowAnim.onMove = onMove; flowAnim.onLeave = onLeave;
-
-  const draw = (now) => {
-    const st = flowAnim;
-    if (!st || st.cv !== cv) return;
-    const view = document.querySelector('#view-dashboard');
-    if (!view || view.hidden || document.hidden) { st.raf = 0; return; }
-
-    const rawDt = Math.min(1.5, Math.max(0.001, (now - st.last) / 1000));
-    const dt = Math.min(0.05, rawDt);
-    const pdt = Math.min(0.5, rawDt);
-    st.last = now;
-    const t = now / 1000;
-
-    // ── 背景：一次贴图（底色+暗角+颗粒）→ 星云层（只改 alpha 做呼吸）→ 星场视差 ──
-    // 这三步都是 drawImage，不再每帧创建全屏渐变（原来星云 5 次全屏 fillRect 是最大开销）。
-    if (st.bgBase) ctx.drawImage(st.bgBase, 0, 0, w, h);
-
-    if (st.bgNebula) {
-      ctx.globalCompositeOperation = 'lighter';
-      ctx.globalAlpha = 0.70 + 0.30 * (0.5 + 0.5 * Math.sin(t * 0.08));
-      ctx.drawImage(st.bgNebula, 0, 0, w, h);
-      ctx.globalAlpha = 1;
-      ctx.globalCompositeOperation = 'source-over';
-    }
-
-    // 星场双层视差（远层慢、近层快）
-    if (st.starLayer) {
-      const fx = Math.sin(t * 0.032) * 6;
-      const fy = Math.cos(t * 0.026) * 4;
-      ctx.globalAlpha = 0.90 + 0.10 * Math.sin(t * 0.45);
-      ctx.drawImage(st.starLayer, fx, fy, w, h);
-      ctx.globalAlpha = 1;
-    }
-    if (st.starNear) {
-      const nx2 = Math.sin(t * 0.075) * 15;
-      const ny2 = Math.cos(t * 0.061) * 10;
-      ctx.globalAlpha = 0.85 + 0.15 * Math.sin(t * 0.9 + 1.2);
-      ctx.drawImage(st.starNear, nx2, ny2, w, h);
-      ctx.globalAlpha = 1;
-    }
-
-    ctx.globalCompositeOperation = 'lighter';
-    {
-      // lite 模式只留 1/3 的闪烁星：背景仍然是"活的"，但不至于晃眼
-      const list = reduceMotion ? st.twinkles.slice(0, 16) : st.twinkles;
-      for (const tw of list) {
-        const al = tw.base * (0.45 + 0.55 * Math.abs(Math.sin(t * tw.sp + tw.ph))) * (reduceMotion ? 0.7 : 1);
-        ctx.beginPath();
-        ctx.arc(tw.x, tw.y, tw.r, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(235,242,255,' + al.toFixed(3) + ')';
-        ctx.fill();
-      }
-    }
-
-    if (!reduceMotion) {
-      for (const d of st.dust) {
-        d.x += d.vx * dt; d.y += d.vy * dt;
-        if (d.y < -6) { d.y = h + 6; d.x = Math.random() * w; }
-        if (d.x < -6) d.x = w + 6; else if (d.x > w + 6) d.x = -6;
-        const tw2 = 0.65 + 0.35 * Math.sin(t * 2 + d.tw);
-        ctx.beginPath();
-        ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(' + S.part[0] + ',' + S.part[1] + ',' + S.part[2] + ',' + (d.a * tw2).toFixed(3) + ')';
-        ctx.fill();
-      }
-    }
-
-    // 流星
-    if (!reduceMotion && st.meteor) {
-      const m = st.meteor;
-      m.next -= rawDt;
-      if (m.life <= 0 && m.next <= 0) {
-        m.x = w * (0.15 + Math.random() * 0.55);
-        m.y = h * (0.05 + Math.random() * 0.3);
-        const ang = 0.35 + Math.random() * 0.25;
-        const sp = 260 + Math.random() * 160;
-        m.vx = Math.cos(ang) * sp; m.vy = Math.sin(ang) * sp;
-        m.life = 1.0;
-        m.next = 4 + Math.random() * 6;
-      }
-      if (m.life > 0) {
-        m.x += m.vx * rawDt; m.y += m.vy * rawDt;
-        m.life -= rawDt * 1.5;
-        const tailX = m.x - m.vx * 0.10, tailY = m.y - m.vy * 0.10;
-        const lg = ctx.createLinearGradient(m.x, m.y, tailX, tailY);
-        lg.addColorStop(0, 'rgba(255,255,255,' + (0.75 * Math.max(0, m.life)).toFixed(3) + ')');
-        lg.addColorStop(1, 'rgba(160,200,255,0)');
-        ctx.strokeStyle = lg;
-        ctx.lineWidth = 1.6;
-        ctx.beginPath(); ctx.moveTo(m.x, m.y); ctx.lineTo(tailX, tailY); ctx.stroke();
-        ctx.beginPath(); ctx.arc(m.x, m.y, 1.6, 0, Math.PI * 2);
-        ctx.fillStyle = 'rgba(255,255,255,' + (0.9 * Math.max(0, m.life)).toFixed(3) + ')';
-        ctx.fill();
-      }
-    }
-    ctx.globalCompositeOperation = 'source-over';
-
-    // 文字区遮罩：左右两列标签下面压一层暗色渐隐。
-    // 加了星云/星场后背景变亮，白字对比从 6.19 掉到 4.04（probe_region 实测），
-    // 这层把两列重新压暗，同时让画面边缘更"深空"。
-    const scrimW = w * 0.30;
-    const scrimL = ctx.createLinearGradient(0, 0, scrimW, 0);
-    scrimL.addColorStop(0, 'rgba(4,6,14,0.62)');
-    scrimL.addColorStop(0.62, 'rgba(4,6,14,0.30)');
-    scrimL.addColorStop(1, 'rgba(4,6,14,0)');
-    ctx.fillStyle = scrimL;
-    ctx.fillRect(0, 0, scrimW, h);
-    const scrimR = ctx.createLinearGradient(w - scrimW, 0, w, 0);
-    scrimR.addColorStop(0, 'rgba(4,6,14,0)');
-    scrimR.addColorStop(0.38, 'rgba(4,6,14,0.30)');
-    scrimR.addColorStop(1, 'rgba(4,6,14,0.62)');
-    ctx.fillStyle = scrimR;
-    ctx.fillRect(w - scrimW, 0, scrimW, h);
-
-    // ── 连线：沿路径渐变 + 宽度随权重 + 电流虚线 ──
-    for (const e of st.edges) {
-      const hot = st.hover && (st.hover === e.a || st.hover === e.m);
-      const mx = (e.a.x + e.m.x) / 2;
-      const grad = ctx.createLinearGradient(e.a.x, e.a.y, e.m.x, e.m.y);
-      const c1 = S.edge[0], c2 = S.edge[1];
-      grad.addColorStop(0, 'rgba(' + c1[0] + ',' + c1[1] + ',' + c1[2] + ',' + ((0.22 + 0.42 * e.w) * (hot ? 1.8 : 1)).toFixed(3) + ')');
-      grad.addColorStop(1, 'rgba(' + c2[0] + ',' + c2[1] + ',' + c2[2] + ',' + ((0.18 + 0.38 * e.w) * (hot ? 1.8 : 1)).toFixed(3) + ')');
-      ctx.beginPath();
-      ctx.moveTo(e.a.x, e.a.y);
-      ctx.bezierCurveTo(mx, e.a.y, mx, e.m.y, e.m.x, e.m.y);
-      ctx.strokeStyle = grad;
-      ctx.lineWidth = 0.8 + 2.6 * e.w;
-      ctx.stroke();
-
-      if (S.dashes && !reduceMotion) {
-        // 沿同一路径叠一层短虚线并让它流动，暗示"电流/管道"
-        ctx.save();
-        ctx.setLineDash([2, 14]);
-        ctx.lineDashOffset = -(t * 46) % 16;
-        ctx.beginPath();
-        ctx.moveTo(e.a.x, e.a.y);
-        ctx.bezierCurveTo(mx, e.a.y, mx, e.m.y, e.m.x, e.m.y);
-        ctx.strokeStyle = 'rgba(' + c2[0] + ',' + c2[1] + ',' + c2[2] + ',' + (0.20 + 0.25 * e.w).toFixed(3) + ')';
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-        ctx.restore();
-      }
-    }
-
-    // ── 吐粒子：时间累加器（与帧率无关）──
-    {
-      const cap = reduceMotion ? 160 : FLOW_MAX_PARTICLES;
-      const rate = reduceMotion ? 16 : 34;
-      for (const e of st.edges) {
-        e.acc = (e.acc || 0) + e.w * rate * rawDt;
-        let n = Math.floor(e.acc);
-        e.acc -= n;
-        for (let i = 0; i < n && st.parts.length < cap; i++) {
-          st.parts.push({
-            e, t: 0,
-            sp: (0.22 + Math.random() * 0.20 + e.w * 0.18) * (reduceMotion ? 0.6 : 1),
-            size: 1.3 + Math.random() * 1.7 + e.w * 1.3,
-            hot: now - e.last < 60e3, wob: (Math.random() - 0.5) * 0.5,
-            glint: Math.random() < 0.18,
-          });
-        }
-      }
-    }
-
-    // ── 粒子推进 + 汇聚（批量绘制）──
-    // 性能要点：原来每个粒子要画 5 个拖尾圆 + 本体 = 最多 2000+ 次 arc/fill。
-    // 现在先算好位置，再按「热/冷」两组各用**一条路径**画完拖尾与本体，
-    // 每帧的绘图调用从 O(粒子数) 降到 O(1)（这条是 60fps 下的主要瓶颈）。
-    const alive = [];
-    for (const pt of st.parts) {
-      const rush = pt.t > 0.82 ? 1 + (pt.t - 0.82) * 6 : 1;
-      pt.t += pt.sp * rush * pdt;
-      if (pt.t >= 1) {
-        pt.e.m.feed = Math.min(1, pt.e.m.feed + 0.5);
-        st.pulses.push({ x: pt.e.m.x, y: pt.e.m.y, r: pt.e.m.r * 0.9, a: 0.7, hot: pt.hot, life: 0 });
-        continue;
-      }
-      const e = pt.e;
-      const mx = (e.a.x + e.m.x) / 2;
-      const p = pt.t;
-      pt.cx = bez(e.a.x, mx, mx, e.m.x, p);
-      pt.cy = bez(e.a.y, e.a.y, e.m.y, e.m.y, p) + Math.sin(p * Math.PI) * pt.wob * 12;
-      pt.shrink = p > 0.82 ? 1 - (p - 0.82) / 0.18 : 1;
-      pt.mx = mx;
-      alive.push(pt);
-    }
-    st.parts = alive;
-
-    ctx.globalCompositeOperation = 'lighter';
-    for (const hot of [false, true]) {
-      const col = hot ? S.hot : S.part;
-      // 拖尾：一条路径画完该组所有粒子的尾迹
-      ctx.beginPath();
-      for (const pt of st.parts) {
-        if (pt.hot !== hot) continue;
-        const e = pt.e;
-        const p0 = pt.t;
-        for (let k = 1; k <= 3; k++) {
-          const tp = Math.max(0, p0 - k * 0.02);
-          const tx = bez(e.a.x, pt.mx, pt.mx, e.m.x, tp);
-          const ty = bez(e.a.y, e.a.y, e.m.y, e.m.y, tp) + Math.sin(tp * Math.PI) * pt.wob * 12;
-          if (k === 1) ctx.moveTo(pt.cx, pt.cy);
-          ctx.lineTo(tx, ty);
-        }
-      }
-      ctx.strokeStyle = 'rgba(' + col[0] + ',' + col[1] + ',' + col[2] + ',0.26)';
-      ctx.lineWidth = 1.1;
-      ctx.stroke();
-      // 本体：一条路径画完该组所有粒子
-      ctx.beginPath();
-      for (const pt of st.parts) {
-        if (pt.hot !== hot) continue;
-        const rr2 = Math.max(0.6, pt.size * pt.shrink);
-        ctx.moveTo(pt.cx + rr2, pt.cy);
-        ctx.arc(pt.cx, pt.cy, rr2, 0, Math.PI * 2);
-      }
-      ctx.fillStyle = 'rgba(' + col[0] + ',' + col[1] + ',' + col[2] + ',0.95)';
-      ctx.fill();
-    }
-    // 星芒点缀（少量粒子）
-    ctx.beginPath();
-    let glintCount = 0;
-    for (const pt of st.parts) {
-      if (!pt.glint || pt.shrink <= 0.6) continue;
-      const gl = pt.size * 3.2 * pt.shrink;
-      ctx.moveTo(pt.cx - gl, pt.cy); ctx.lineTo(pt.cx + gl, pt.cy);
-      ctx.moveTo(pt.cx, pt.cy - gl); ctx.lineTo(pt.cx, pt.cy + gl);
-      glintCount++;
-    }
-    if (glintCount) {
-      ctx.strokeStyle = 'rgba(255,255,255,0.20)';
-      ctx.lineWidth = 0.8;
-      ctx.stroke();
-    }
-    ctx.globalCompositeOperation = 'source-over';
-
-    // ── 汇聚涟漪：双环（亮细环 + 宽淡环）──
-    const pulses = [];
-    for (const pu of st.pulses) {
-      pu.life += Math.min(pdt, 0.1);
-      pu.r += Math.min(pdt, 0.1) * 52;
-      pu.a -= Math.min(pdt, 0.1) * 1.7;
-      if (pu.a <= 0) continue;
-      pulses.push(pu);
-      ctx.beginPath();
-      ctx.arc(pu.x, pu.y, pu.r, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(' + (pu.hot ? S.hot.join(',') : S.ring) + ',' + (pu.a * 0.85).toFixed(3) + ')';
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.arc(pu.x, pu.y, pu.r * 0.72, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(' + (pu.hot ? S.hot.join(',') : S.ring) + ',' + (pu.a * 0.30).toFixed(3) + ')';
-      ctx.lineWidth = 3.2;
-      ctx.stroke();
-    }
-    st.pulses = pulses;
-
-    // ── 球：外晕 → 内芯 → 高光 → 描边 → 运行弧 ──
-    for (const n of st.nodes) {
-      const isAcc = n.kind === 'acc';
-      const pal = isAcc ? S.acc : S.mod;
-      const hovered = st.hover === n;
-      const id = n.idle || {};
-      const breath = 1 + (id.breathAmp || 0.03) * Math.sin(t * (id.breathSp || 0.5) + n.phase);
-      const r = n.r * (hovered ? 1.14 : 1) * (1 + n.feed * 0.10) * breath;
-      const glowR = r * (3.0 + n.feed * 1.6) * S.glow;
-
-      // 外晕 + 球体：全部用预渲染精灵贴图（原来这里是 3 个 createRadialGradient / 帧）
-      const halo = isAcc ? st.spriteHaloAcc : st.spriteHaloMod;
-      const orb = isAcc ? st.spriteOrbAcc : st.spriteOrbMod;
-      if (halo) {
-        const gsz = glowR;
-        ctx.globalAlpha = (hovered ? 1.0 : 0.85);
-        ctx.drawImage(halo, n.x - gsz, n.y - gsz, gsz * 2, gsz * 2);
-        ctx.globalAlpha = 1;
-      }
-      if (orb) {
-        const osz = r / 0.44;   // 精灵里球半径占 44%
-        ctx.drawImage(orb, n.x - osz / 2, n.y - osz / 2, osz, osz);
-      }
-
-      // ── 待机动作一：一颗小卫星沿倾斜轨道绕行 ──
-      // 每个球的公转速度/方向/轨道倾角都不同，所以整屏不会同步成"呼吸灯"。
-      const oa = t * (id.orbitSp || 0.4) + n.phase;
-      const orx = r * (id.orbitR || 1.6);
-      // 短轴取绝对值：cos(tilt) 在 (π/2, π) 区间为负，直接传给 ellipse 会抛
-      // IndexSizeError（实测踩到，整个绘制循环被异常打断 → 画面卡住）。
-      const flatten = 0.30 + 0.55 * Math.abs(Math.cos(id.orbitTilt || 0.5));
-      const ory = orx * flatten;
-      // 轨道线：极淡，只提示"这个球在转"
-      ctx.beginPath();
-      ctx.ellipse(n.x, n.y, orx, ory, 0, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(' + hexRGB(pal.core) + ',' + (hovered ? 0.30 : 0.14).toFixed(2) + ')';
-      ctx.lineWidth = 0.8;
-      ctx.stroke();
-      // 卫星本体（前面时更亮，绕到后面时压暗 → 有穿插感）
-      const depth = Math.sin(oa);
-      const ox = n.x + Math.cos(oa) * orx;
-      const oy = n.y + Math.sin(oa) * ory;
-      const sAlpha = 0.35 + 0.5 * (0.5 + 0.5 * depth);
-      const sR = Math.max(1.1, r * 0.13);
-      ctx.beginPath();
-      ctx.arc(ox, oy, sR * 2.6, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(' + hexRGB(pal.core) + ',' + (sAlpha * 0.16).toFixed(3) + ')';
-      ctx.fill();
-      ctx.beginPath();
-      ctx.arc(ox, oy, sR, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(255,255,255,' + (sAlpha * 0.95).toFixed(3) + ')';
-      ctx.fill();
-
-      // ── 待机动作二：高光沿球面缓慢扫过 ──
-      // 原来用 clip + 逐帧 createLinearGradient（每个球每帧一次），改成一条旋转弧线，
-      // 视觉上等价（一道亮痕绕着球转），成本降到一次 arc+stroke。
-      const sa = t * (id.sweepSp || 0.25) + (id.sweepPh || 0);
-      ctx.beginPath();
-      ctx.arc(n.x, n.y, r * 0.92, sa, sa + 0.55);
-      ctx.strokeStyle = 'rgba(255,255,255,' + (hovered ? 0.34 : 0.20).toFixed(2) + ')';
-      ctx.lineWidth = Math.max(1.2, r * 0.14);
-      ctx.lineCap = 'round';
-      ctx.stroke();
-      ctx.lineCap = 'butt';
-
-      // 被喂亮时的一圈额外光
-      if (n.feed > 0.05) {
-        ctx.beginPath();
-        ctx.arc(n.x, n.y, r * (1.5 + n.feed * 0.6), 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(' + hexRGB(pal.core) + ',' + (n.feed * 0.45).toFixed(3) + ')';
-        ctx.lineWidth = 2;
-        ctx.stroke();
-      }
-
-      // 运行中：旋转弧（不是整圈，像在"扫描"）
-      if (n.running) {
-        const a0 = t * 2.2 + n.phase;
-        ctx.beginPath();
-        ctx.arc(n.x, n.y, r + 5, a0, a0 + Math.PI * 1.15);
-        ctx.strokeStyle = 'rgba(61,220,151,' + (0.45 + 0.35 * Math.abs(Math.sin(t * 2.4))).toFixed(2) + ')';
-        ctx.lineWidth = 1.8;
-        ctx.lineCap = 'round';
-        ctx.stroke();
-        ctx.lineCap = 'butt';
-      }
-
-      // 标签：主名 + 副值（mono），带阴影保证在极光背景上也能读
-      ctx.save();
-      ctx.shadowColor = 'rgba(0,0,0,0.55)';
-      ctx.shadowBlur = 6;
-      ctx.textAlign = isAcc ? 'right' : 'left';
-      ctx.textBaseline = 'middle';
-      const lx = isAcc ? n.x - r - 11 : n.x + r + 11;
-      ctx.font = '600 12.5px ui-sans-serif, system-ui, "PingFang SC", "Microsoft YaHei", sans-serif';
-      if ('letterSpacing' in ctx) ctx.letterSpacing = '0.3px';
-      ctx.fillStyle = hovered ? 'rgba(255,255,255,0.98)' : 'rgba(226,234,252,0.94)';
-      ctx.fillText(n.label.length > 10 ? n.label.slice(0, 10) + '…' : n.label, lx, n.y - 7);
-      ctx.font = '11px ui-monospace, Menlo, Consolas, monospace';
-      if ('letterSpacing' in ctx) ctx.letterSpacing = '0px';
-      ctx.fillStyle = 'rgba(' + hexRGB(pal.core) + ',0.72)';
-      ctx.fillText(n.value.toFixed(2) + ' 分', lx, n.y + 8);
-      ctx.restore();
-    }
-
-    st.raf = requestAnimationFrame(draw);
-  };
-
-  // 可重入启动：视图隐藏时循环会主动停（省 CPU），切回来必须能接着跑——
-  // 之前没有恢复路径，一旦停摆就只能等拓扑变化，表现为"图卡死"。
-  flowAnim.start = () => {
-    const st = flowAnim;
-    if (!st || st.cv !== cv || st.raf) return;
-    st.last = performance.now();
-    st.raf = requestAnimationFrame(draw);
-  };
-  // 手动泵帧入口：离屏/后台标签页里 rAF 会被浏览器挂起（实测 ego 离屏窗口完全不触发），
-  // 自动化验证时靠它按合成时间戳推进，避免"看起来没动画"的误判。
-  flowAnim.frame = (ts) => draw(typeof ts === 'number' ? ts : performance.now());
-  flowAnim.start();
-}
-
-// hexRGB 把 #rrggbb 转成 "r,g,b" 片段，方便拼 rgba()
-function hexRGB(hex) {
-  const s = String(hex || '#ffffff').replace('#', '');
-  const n = parseInt(s.length === 3 ? s.split('').map(c => c + c).join('') : s, 16);
-  return ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255);
-}
-
-function bez(p0, p1, p2, p3, t) {
-  const u = 1 - t;
-  return u * u * u * p0 + 3 * u * u * t * p1 + 3 * u * t * t * p2 + t * t * t * p3;
-}
-
-async function loadDashboard() {
-  const note = $('dashNote');
-  if (note) note.textContent = '读取中…';
-  try {
-    const [ov, mt, us, bal, logs] = await Promise.all([
-      api('overview'), api('request_metrics'), api('usage?hours=24'), api('balance_history?hours=24'),
-      api('request_logs?limit=600').catch(() => ({ entries: [] })),
-    ]);
-    renderDashboard(ov || {}, mt || {}, us || {}, bal || {}).catch(() => {});
-    renderFlowMatrix(ov || {}, logs || {});
-    if (note) note.textContent = '更新于 ' + new Date().toLocaleTimeString() + ' · 动画持续，数据手动刷新';
-  } catch (e) {
-    if (note) note.textContent = '读取失败：' + e.message;
-  }
-}
-
-
-// ── 图表库按需加载（CDN 优先，本地兜底）────────────────────────────────────
-//
-// echarts 压缩后仍有 ~1MB。以前它写死在 index.html 里，等于每次打开面板都要先下 1MB，
-// 而只有仪表盘/余额两个视图用到它。现在改成首次真正要画图时才加载，并按可达性依次试：
-//   jsdelivr → unpkg → staticfile → baomitu → 本服务 /panel/echarts.min.js
-// 全失败就安静降级（图表区留空，不影响其它功能）。
-let echartsPromise = null;
-const ECHARTS_SRC = [
-  'https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js',
-  'https://unpkg.com/echarts@5.5.1/dist/echarts.min.js',
-  'https://cdn.staticfile.org/echarts/5.5.1/echarts.min.js',
-  'https://lib.baomitu.com/echarts/5.5.1/echarts.min.js',
-  'echarts.min.js',
-];
-
-function loadScriptOnce(src) {
-  return new Promise((resolve, reject) => {
-    const el = document.createElement('script');
-    el.src = src;
-    el.async = true;
-    el.onload = () => resolve(true);
-    el.onerror = () => { el.remove(); reject(new Error('load failed: ' + src)); };
-    document.head.appendChild(el);
-  });
-}
-
-function ensureECharts() {
-  if (window.echarts) return Promise.resolve(true);
-  if (echartsPromise) return echartsPromise;
-  echartsPromise = (async () => {
-    for (const src of ECHARTS_SRC) {
-      try {
-        await loadScriptOnce(src);
-        if (window.echarts) return true;
-      } catch (e) {
-        // 换下一个源
-      }
-    }
-    console.warn('[panel] echarts 所有源都加载失败，图表降级');
-    return false;
-  })();
-  return echartsPromise;
-}
-
-function dashMinuteKey(iso) {
-  const d = new Date(iso);
-  if (isNaN(d)) return null;
-  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') +
-    ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-}
-
-async function renderDashboard(ov, mt, us, bal) {
-  const recent = Array.isArray(mt.recent) ? mt.recent : [];
-  const now = Date.now();
-  const win5 = recent.filter(r => { const t = Date.parse(r.time); return Number.isFinite(t) && now - t <= 5 * 60 * 1000; });
-  const credits5 = win5.reduce((s, r) => s + (Number(r.credit) || 0), 0);
-  const tok5 = win5.reduce((s, r) => s + (Number(r.total_tokens) || 0), 0);
-  const todayCredits = (us.totals && Number(us.totals.credits)) || 0;
-  const todayReq = (us.totals && Number(us.totals.requests)) || 0;
-  const sr = mt.success_rate;
-  const inFlight = Number(mt.in_flight) || 0;
-  const full = Number(ov.in_flight_full) || 0;
-
-  if ($('dashKpis')) {
-    $('dashKpis').innerHTML =
-      usKpi(String(inFlight), '在途请求', inFlight ? 'c-accent' : 'c-mute',
-        full ? full + ' 个账号在途占满' : '无账号占满') +
-      usKpi(credits5.toFixed(2), '近 5 分钟积分', credits5 > 0 ? 'c-warn' : 'c-mute',
-        win5.length ? win5.length + ' 次请求 · ' + fmtTok(tok5) + ' tok' : '窗口内无请求') +
-      usKpi(sr == null ? '—' : Number(sr).toFixed(1) + '%', '成功率', sr == null ? 'c-mute' : (sr >= 99 ? 'c-ok' : 'c-warn'),
-        '完成 ' + (mt.completed || 0) + ' · 失败 ' + (mt.failed || 0)) +
-      usKpi(fmtMs(mt.avg_duration_ms), '平均耗时', 'c-soft', 'http 成功率 ' + (mt.http_success_rate == null ? '—' : mt.http_success_rate + '%')) +
-      usKpi(todayCredits.toFixed(2), '今日消耗积分', 'c-accent', todayReq + ' 次请求 · ' +
-        (todayCredits > 0 && todayReq > 0 ? (todayCredits / todayReq).toFixed(3) + ' 分/次' : '—')) +
-      usKpi(String(ov.healthy == null ? '—' : ov.healthy) + '/' + (ov.total == null ? '—' : ov.total), '可用账号', 'c-ok',
-        '冷却 ' + (ov.cooling || 0) + ' · 禁用 ' + (ov.disabled || 0));
-  }
-
-  // ── 每分钟积分柱状图（近 15 分钟）──
-  const buckets = new Map();
-  for (let i = 14; i >= 0; i--) {
-    const d = new Date(now - i * 60000);
-    const k = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0') +
-      ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-    buckets.set(k, { label: k.slice(11), credits: 0, reqs: 0 });
-  }
-  let outside = 0;
-  for (const r of recent) {
-    const k = dashMinuteKey(r.time);
-    if (!k) continue;
-    if (!buckets.has(k)) { outside++; continue; }
-    const b = buckets.get(k);
-    b.credits += Number(r.credit) || 0;
-    b.reqs += 1;
-  }
-  const pts = [...buckets.values()];
-  const maxC = Math.max(0.0001, ...pts.map(p => p.credits));
-  const maxR = Math.max(1, ...pts.map(p => p.reqs));
-
-  // 图表库按需加载：只有真的要看仪表盘时才拉（CDN 优先，失败回落到手绘 SVG）。
-  // 放在空态判断之后，避免"没数据"也要等 1MB 下载。
-  await ensureECharts();
-
-  // 余额趋势与主图走两条独立通道：主图可能命中 ECharts 分支后 return，
-  // 所以余额图必须在分支之前渲染（这里踩过：放在兜底路径里 → 浏览器里整块空白）。
-  renderBalanceChart(bal);
-
-  // 优先用 ECharts（动效 + 交互 tooltip）；库没加载成功时回落到手绘 SVG。
-  // 两条路都产出"每分钟积分 + 请求数"，所以面板在任何环境下都不会白屏。
-  if (renderDashChart(pts, maxC, maxR)) {
-    if ($('dashChartNote')) {
-      $('dashChartNote').textContent = '峰值 ' + maxC.toFixed(2) + ' 分/分钟 · 窗口内 ' + recent.length + ' 条请求记录' +
-        (outside ? '（' + outside + ' 条早于 15 分钟）' : '');
-    }
-    renderInFlightRows(ov, inFlight);
-    return;
-  }
-
-  const W = 1000, H = 200, padL = 44, padB = 22, padT = 10;
-  const bw = (W - padL - 8) / pts.length;
-  let bars = '';
-  pts.forEach((p, i) => {
-    const hC = Math.round((H - padT - padB) * (p.credits / maxC));
-    const x = padL + i * bw + bw * 0.15;
-    const w = bw * 0.7;
-    if (p.credits > 0) {
-      bars += '<rect x="' + x.toFixed(1) + '" y="' + (H - padB - hC) + '" width="' + w.toFixed(1) + '" height="' + hC +
-        '" rx="2" fill="var(--accent)" opacity="0.85"><title>' + p.label + ' · ' + p.credits.toFixed(3) + ' 积分 · ' + p.reqs + ' 次</title></rect>';
-    }
-    // 请求数用一条细柱叠在积分柱右侧，便于同屏对比"流量"与"花费"
-    const hR = Math.round((H - padT - padB) * (p.reqs / maxR) * 0.5);
-    if (p.reqs > 0) {
-      bars += '<rect x="' + (x + w - 2).toFixed(1) + '" y="' + (H - padB - hR) + '" width="2.5" height="' + hR +
-        '" fill="var(--ok)" opacity="0.9"><title>' + p.label + ' · ' + p.reqs + ' 次请求</title></rect>';
-    }
-    if (i % 3 === 0) {
-      bars += '<text x="' + (x + w / 2).toFixed(1) + '" y="' + (H - 6) + '" font-size="10" fill="var(--ink-3)" text-anchor="middle">' + p.label + '</text>';
-    }
-  });
-  if ($('dashChart')) {
-    $('dashChart').innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" height="200" preserveAspectRatio="none">' +
-      '<line x1="' + padL + '" y1="' + (H - padB) + '" x2="' + (W - 4) + '" y2="' + (H - padB) + '" stroke="var(--line)" stroke-width="1"/>' +
-      '<text x="4" y="' + (padT + 8) + '" font-size="10" fill="var(--ink-3)">' + maxC.toFixed(2) + ' 分</text>' +
-      bars + '</svg>';
-  }
-  if ($('dashChartNote')) {
-    $('dashChartNote').textContent = '峰值 ' + maxC.toFixed(2) + ' 分/分钟 · 窗口内 ' + recent.length + ' 条请求记录' +
-      (outside ? '（' + outside + ' 条早于 15 分钟）' : '');
-  }
-
-  renderInFlightRows(ov, inFlight);
-}
-
-/* 余额趋势：各账号剩余积分堆叠面积图（数据来自 /panel/api/balance_history）。
-   为什么堆叠：单看总量会掩盖"某个号在掉、另一个在涨"；堆叠后每层厚度就是该号余额，
-   掉层的形状一眼能看出是谁在被消耗。 */
-async function renderBalanceChart(bal) {
-  const el = $('dashBalance');
-  const note = $('dashBalNote');
-  const hint = $('dashBalHint');
-  if (!el) return;
-
-  if (!bal || bal.enabled === false) {
-    el.innerHTML = '<div class="us-empty">余额趋势未启用（后端未加载采样器）</div>';
-    if (note) note.textContent = '未启用';
-    return;
-  }
-  const pts = bal.points || [];
-  if (!pts.length) {
-    el.innerHTML = '<div class="us-empty">还没有采样点：每次余额刷新（默认 5 分钟）会记一条</div>';
-    if (note) note.textContent = '等待首次采样';
-    if (hint) hint.textContent = '—';
-    return;
-  }
-
-  const metas = bal.accounts || [];
-  const nameOf = (uid) => {
-    const m = metas.find((x) => x.uid === uid);
-    return (m && m.nickname) || uid.slice(0, 8);
-  };
-  const labels = pts.map((p) => {
-    const d = new Date(p.t);
-    return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
-  });
-  const palette = ['#5b7cfa', '#3ddc97', '#f5b544', '#e06c9f', '#8b7cf6', '#4fc3f7', '#ff8a65', '#a5d6a7', '#c5a3ff', '#ffd54f'];
-  const uids = metas.map((m) => m.uid).filter((uid) => pts.some((p) => p.a && p.a[uid] != null));
-
-  const last = pts[pts.length - 1];
-  if (note) note.textContent = '共 ' + pts.length + ' 个采样点 · 当前合计 ' + (last.total != null ? last.total : '—') + ' 分';
-  if (hint) {
-    hint.textContent = fmtLocalDateTime(new Date(pts[0].t).getTime()) + ' → ' + fmtLocalDateTime(new Date(last.t).getTime());
-  }
-
-  if (typeof window === 'undefined' || !window.echarts) {
-    el.innerHTML = '<div class="us-empty">图表库未加载，无法绘制余额趋势（接口数据已就绪）</div>';
-    return;
-  }
-  try {
-    if (!el.__inst || (el.__inst.isDisposed && el.__inst.isDisposed())) {
-      el.innerHTML = '';
-      if (!window.echarts && !(await ensureECharts())) return;
-      el.__inst = window.echarts.init(el, null, { renderer: 'canvas' });
-      addEventListener('resize', () => { try { el.__inst && el.__inst.resize(); } catch (e) {} });
-    }
-    el.__inst.setOption({
-      animationDuration: 600,
-      grid: { left: 52, right: 16, top: 34, bottom: 26 },
-      legend: { top: 0, textStyle: { fontSize: 10 }, itemWidth: 10, itemHeight: 8, type: 'scroll' },
-      tooltip: {
-        trigger: 'axis',
-        formatter: (ps) => {
-          if (!ps || !ps.length) return '';
-          let sum = 0;
-          for (const p of ps) sum += Number(p.value) || 0;
-          return ps[0].axisValue + '<br/>合计 ' + sum.toFixed(0) + ' 分';
-        },
-      },
-      xAxis: {
-        type: 'category', data: labels, boundaryGap: false,
-        axisLabel: { fontSize: 10, interval: Math.max(0, Math.floor(labels.length / 8)) },
-        axisLine: { lineStyle: { color: 'var(--line)' } },
-      },
-      yAxis: {
-        type: 'value',
-        axisLabel: { fontSize: 10 },
-        splitLine: { lineStyle: { color: 'var(--line)', type: 'dashed', opacity: 0.5 } },
-      },
-      series: uids.map((uid, i) => ({
-        name: nameOf(uid),
-        type: 'line', stack: 'bal', smooth: true, symbol: 'none',
-        areaStyle: { opacity: 0.55 },
-        lineStyle: { width: 1 },
-        itemStyle: { color: palette[i % palette.length] },
-        data: pts.map((p) => (p.a && p.a[uid] != null ? p.a[uid] : 0)),
-      })),
-    }, { notMerge: true });
-    try { requestAnimationFrame(() => { try { el.__inst && el.__inst.resize(); } catch (e) {} }); } catch (e) {}
-  } catch (e) {
-    el.innerHTML = '<div class="us-empty">余额趋势渲染失败：' + esc(String((e && e.message) || e)) + '</div>';
-  }
-}
-
-/* 仪表盘图表：ECharts 版（动效 + 双轴 + 交互 tooltip）。
-   返回 true 表示已渲染；库缺失（离线调试器 / CSP 未放行 / 加载失败）时返回 false，
-   调用方回落到手绘 SVG——两条路产出同样的信息，面板不会因为库没加载而空白。 */
-let dashChartInst = null;
-function renderDashChart(pts, maxC, maxR) {
-  const el = $('dashChart');
-  if (!el || typeof window === 'undefined' || !window.echarts) return false;
-  try {
-    const css = (name, fallback) => {
-      try {
-        const v = getComputedStyle(document.documentElement).getPropertyValue(name);
-        return (v || '').trim() || fallback;
-      } catch (e) { return fallback; }
-    };
-    const accent = css('--accent', '#5b7cfa');
-    const ok = css('--ok', '#3ddc97');
-    const ink3 = css('--ink-3', '#6b7488');
-    const line = css('--line', '#262c3a');
-
-    // 复用实例：每次刷新重建 canvas 会打断动画连续性，也会泄漏
-    if (!dashChartInst || dashChartInst.isDisposed && dashChartInst.isDisposed()) {
-      el.innerHTML = '';
-      dashChartInst = window.echarts.init(el, null, { renderer: 'canvas' });
-      addEventListener('resize', () => { try { dashChartInst && dashChartInst.resize(); } catch (e) {} });
-    }
-
-    dashChartInst.setOption({
-      animationDuration: 650,
-      animationEasing: 'cubicOut',
-      grid: { left: 46, right: 46, top: 18, bottom: 26 },
-      tooltip: {
-        trigger: 'axis',
-        axisPointer: { type: 'shadow' },
-        formatter: (ps) => {
-          const t = ps && ps[0] ? ps[0].axisValue : '';
-          const c = ps.find((x) => x.seriesName === '积分');
-          const r = ps.find((x) => x.seriesName === '请求数');
-          return t + '<br/>积分 ' + (c ? Number(c.value).toFixed(3) : '0') +
-                 ' · 请求 ' + (r ? r.value : '0') + ' 次';
-        },
-      },
-      legend: { show: false },
-      xAxis: {
-        type: 'category',
-        data: pts.map((p) => p.label),
-        axisLine: { lineStyle: { color: line } },
-        axisTick: { show: false },
-        axisLabel: { color: ink3, fontSize: 10, interval: 2 },
-      },
-      yAxis: [
-        {
-          type: 'value', name: '', nameTextStyle: { color: ink3, fontSize: 10 },
-          axisLabel: { color: ink3, fontSize: 10, formatter: (v) => (v >= 1 ? v.toFixed(1) : v.toFixed(2)) },
-          splitLine: { lineStyle: { color: line, type: 'dashed', opacity: 0.5 } },
-        },
-        {
-          type: 'value', axisLabel: { color: ink3, fontSize: 10 },
-          splitLine: { show: false },
-        },
-      ],
-      series: [
-        {
-          name: '积分', type: 'bar', yAxisIndex: 0,
-          data: pts.map((p) => Number(p.credits.toFixed(4))),
-          barMaxWidth: 18,
-          itemStyle: {
-            borderRadius: [3, 3, 0, 0],
-            color: new window.echarts.graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: accent },
-              { offset: 1, color: accent + '33' },
-            ]),
-          },
-          emphasis: { itemStyle: { color: accent } },
-        },
-        {
-          name: '请求数', type: 'line', yAxisIndex: 1, smooth: true, symbol: 'circle', symbolSize: 4,
-          data: pts.map((p) => p.reqs),
-          lineStyle: { width: 1.6, color: ok },
-          itemStyle: { color: ok },
-        },
-      ],
-    }, { notMerge: false });
-    // 视图隐藏时 init 得到的是 0 尺寸容器，切回来必须 resize 一次才可见；
-    // 放到 rAF 里等布局完成（直接调会用旧的 0 尺寸）。
-    try { requestAnimationFrame(() => { try { dashChartInst && dashChartInst.resize(); } catch (e) {} }); } catch (e) {}
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
-
-// renderInFlightRows 渲染「在途流量分布」条（ECharts 与 SVG 两条路径共用）。
-function renderInFlightRows(ov, inFlightTotal) {
-  const inFlight = Number(inFlightTotal) || 0;
-  // ── 在途流量分布 ──
-  const accs = (ov.accounts || []).slice().sort((a, b) => (b.in_flight || 0) - (a.in_flight || 0));
-  const maxIf = Math.max(1, ...accs.map(a => a.in_flight || 0));
-  const rows = accs.map(a => {
-    const f = a.in_flight || 0;
-    const pct = Math.round((f / maxIf) * 100);
-    const label = esc(a.nickname || a.uid.slice(0, 8));
-    const color = f > 0 ? 'var(--accent)' : 'var(--line)';
-    return '<div class="ifrow"><span class="ifname">' + label + '</span>' +
-      '<span class="ifbar"><i style="width:' + Math.max(pct, f > 0 ? 6 : 0) + '%;background:' + color + '"></i></span>' +
-      '<span class="ifval">' + f + ' 在途 · ' + (a.credits == null ? '—' : a.credits) + ' 分</span></div>';
-  }).join('');
-  if ($('dashInFlight')) {
-    $('dashInFlight').innerHTML = rows || '<div class="empty"><div class="big">没有账号</div>先在「账号池」添加账号</div>';
-  }
-  if ($('dashIfNote')) {
-    const busy = accs.filter(a => (a.in_flight || 0) > 0).length;
-    $('dashIfNote').textContent = busy + ' 个账号正在承接流量 · 共 ' + inFlight + ' 个在途请求';
-  }
-}
-
-$('btnDash').onclick = () => loadDashboard();   // 唯一的数据刷新入口（不再有自动轮询）
-// 仪表盘**不再定时整页刷新**：每 5 秒重拉一次会把 KPI、柱状图、余额趋势、
-// 积分流向全部重排一遍，视觉上一直在跳（用户明确要求"不要每五秒刷新整体"）。
-// 现在：数据只在进视图时拉一次 + 手动点「刷新」；画面本身的动态由 canvas 动画提供，
-// 它在拿到数据后一直跑，不依赖刷新。
-
-
-
-/* ── 令牌（多 API Key）─────────────────────────────────────────────
-   形态参考 one-api / new-api：每把 key 独立启停、过期、积分配额与用量统计。
-   安全约定：列表只显示打码值；完整 key 只在「创建成功」的响应里出现一次，
-   前端必须当场提示复制（关掉就再也拿不到）。 */
-async function loadTokens() {
-  const note = $('tokCount');
-  try {
-    const d = await api('tokens');
-    tokAll = d.tokens || [];
-    renderTokens(tokAll, d.disabled === true);
-    if (note) note.textContent = tokenCountText();
-  } catch (e) {
-    if (note) note.textContent = '读取失败：' + e.message;
-  }
-}
-
-function tokenCountText() {
-  const shown = filteredTokens().length;
-  if (!tokAll.length) return '0 把令牌';
-  return shown === tokAll.length ? tokAll.length + ' 把令牌' : shown + ' / ' + tokAll.length + ' 把令牌';
-}
-
-function tokStateKey(t) {
-  if (!t.enabled) return 'disabled';
-  if (t.expired) return 'expired';
-  if (t.quota_exceeded) return 'quota';
-  return 'ok';
-}
-
-function filteredTokens() {
-  const q = (tokFilter.q || '').trim().toLowerCase();
-  let list = tokAll.filter(t => {
-    if (tokFilter.state && tokStateKey(t) !== tokFilter.state) return false;
-    if (!q) return true;
-    const hay = [(t.name || ''), (t.note || ''), (t.key || ''), (t.allowed_models || []).join(',')]
-      .join(' ').toLowerCase();
-    return hay.indexOf(q) >= 0;
-  });
-  const by = tokFilter.sort;
-  list = list.slice();
-  if (by === 'name') list.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN'));
-  else if (by === 'used') list.sort((a, b) => Number(b.used_credits || 0) - Number(a.used_credits || 0));
-  else if (by === 'requests') list.sort((a, b) => Number(b.used_requests || 0) - Number(a.used_requests || 0));
-  else list.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
-  return list;
-}
-
-function tokStatus(t) {
-  if (!t.enabled) return '<span class="tag bad">已禁用</span>';
-  if (t.expired) return '<span class="tag bad">已过期</span>';
-  if (t.quota_exceeded) return '<span class="tag bad">配额用尽</span>';
-  return '<span class="tag ok">可用</span>';
-}
-
-function tokLimitCell(t) {
-  const rpm = t.rpm ? t.rpm + ' 次/分' : '不限';
-  const conc = t.max_concurrency ? t.max_concurrency + ' 并发' : '不限并发';
-  const inflight = t.in_flight ? '（在途 ' + t.in_flight + '）' : '';
-  return '<span class="note">' + esc(rpm + ' · ' + conc) + '</span>' + esc(inflight);
-}
-
-function tokQuotaCell(t) {
-  const used = Number(t.used_credits || 0);
-  if (!t.quota_credits) return used.toFixed(2) + ' / 不限';
-  const pct = Math.min(100, Math.round((used / t.quota_credits) * 100));
-  return used.toFixed(2) + ' / ' + t.quota_credits + '（' + pct + '%）' +
-    '<div class="ifbar" style="margin-top:4px"><i style="width:' + pct + '%;background:' + (pct >= 90 ? 'var(--warn)' : 'var(--accent)') + '"></i></div>';
-}
-
-function renderTokens(list, disabled) {
-  const tb = $('tokBody');
-  if (!tb) return;
-  if (disabled) {
-    tb.innerHTML = '<tr><td colspan="8"><div class="empty"><div class="big">未启用令牌管理</div>后端没有加载令牌库（data/tokens.json）</div></td></tr>';
-    return;
-  }
-  if (!list.length) {
-    tb.innerHTML = '<tr><td colspan="8"><div class="empty"><div class="big">还没有令牌</div>用上面的表单创建一把，客户端就能用独立的 key 接入</div></td></tr>';
-    return;
-  }
-  const rows = filteredTokens();
-  if (!rows.length) {
-    tb.innerHTML = '<tr><td colspan="8"><div class="empty"><div class="big">没有匹配的令牌</div>换个搜索词，或把状态筛选切回「全部状态」</div></td></tr>';
-    const note = $('tokCount'); if (note) note.textContent = tokenCountText();
-    return;
-  }
-  tb.innerHTML = rows.map(t =>
-    '<tr>' +
-    '<td class="tok-name">' + esc(t.name || '—') + (t.note ? '<div class="note" style="margin-top:2px">' + esc(t.note) + '</div>' : '') +
-      (t.allowed_models && t.allowed_models.length ? '<div class="note" style="margin-top:2px">仅 ' + esc(t.allowed_models.join(', ')) + '</div>' : '') + '</td>' +
-    '<td><code class="tok-key" title="完整密钥仅在创建时显示一次">' + esc(t.key) + '</code></td>' +
-    '<td>' + tokStatus(t) + '</td>' +
-    '<td class="num">' + tokQuotaCell(t) + '</td>' +
-    '<td class="num">' + (t.used_requests || 0) + '</td>' +
-    '<td>' + tokLimitCell(t) + '</td>' +
-    '<td>' + (t.expires_at ? esc(t.expires_at.slice(0, 10)) : '—') + '</td>' +
-    '<td class="tok-actions">' +
-      '<button class="xs" data-tok="toggle" data-id="' + esc(t.id) + '">' + (t.enabled ? '禁用' : '启用') + '</button> ' +
-      '<button class="xs" data-tok="reset" data-id="' + esc(t.id) + '">重置用量</button> ' +
-      '<button class="xs" data-tok="limits" data-id="' + esc(t.id) + '" data-cur="' + (t.rpm || 0) + '/' + (t.max_concurrency || 0) + '">限流</button> ' +
-      '<button class="xs" data-tok="del" data-id="' + esc(t.id) + '">删除</button>' +
-    '</td></tr>').join('');
-  const note = $('tokCount'); if (note) note.textContent = tokenCountText();
-}
-
-if ($('btnTokAdvanced')) $('btnTokAdvanced').onclick = () => {
-  const row = $('tokAdvancedRow');
-  if (!row) return;
-  row.hidden = !row.hidden;
-  $('btnTokAdvanced').textContent = row.hidden ? '高级选项 ▾' : '高级选项 ▴';
-};
-
-['tokSearch', 'tokState', 'tokSort'].forEach(id => {
-  const el = $(id);
-  if (!el) return;
-  const ev = id === 'tokSearch' ? 'input' : 'change';
-  el.addEventListener(ev, () => {
-    tokFilter.q = ($('tokSearch') || {}).value || '';
-    tokFilter.state = ($('tokState') || {}).value || '';
-    tokFilter.sort = ($('tokSort') || {}).value || 'created';
-    if (tokAll.length) renderTokens(tokAll, false);
-    else { const n = $('tokCount'); if (n) n.textContent = '0 把令牌'; }
-  });
-});
-
-if ($('btnTokCopyAll')) $('btnTokCopyAll').onclick = async () => {
-  const rows = filteredTokens();
-  if (!rows.length) { toast('没有可复制的令牌', 'warn'); return; }
-  const text = rows.map(t => (t.name || t.id) + '\t' + (t.key || '') + '\t' + (t.enabled ? '可用' : '已禁用')).join('\n');
-  try { await navigator.clipboard.writeText(text); toast('已复制 ' + rows.length + ' 条（打码清单）', 'ok'); }
-  catch { toast('复制失败，请检查浏览器权限', 'err'); }
-};
-
-if ($('btnTokCreate')) $('btnTokCreate').onclick = async () => {
-  const name = ($('tokName').value || '').trim();
-  if (!name) { toast('请先填写令牌名称', 'warn'); $('tokName').focus(); return; }
-  if (tokAll.some(t => (t.name || '') === name)) {
-    toast('已有同名令牌：' + name, 'warn');
-    return;
-  }
-  const quota = Number($('tokQuota').value || 0);
-  const rpm = Number($('tokRpm').value || 0);
-  const conc = Number($('tokConc').value || 0);
-  if (!Number.isFinite(quota) || quota < 0) { toast('配额必须是非负数字', 'err'); return; }
-  if (!Number.isFinite(rpm) || rpm < 0) { toast('RPM 必须是非负整数', 'err'); return; }
-  if (!Number.isFinite(conc) || conc < 0) { toast('并发必须是非负整数', 'err'); return; }
-  const models = ($('tokModels').value || '').split(',').map(s => s.trim()).filter(Boolean);
-  const body = {
-    name,
-    quota_credits: quota,
-    expires_at: ($('tokExpires').value || '').trim(),
-    allowed_models: models,
-    note: ($('tokNote').value || '').trim(),
-    rpm: Math.floor(rpm),
-    max_concurrency: Math.floor(conc),
-  };
-  const b = $('btnTokCreate'); b.disabled = true;
-  try {
-    const d = await api('tokens', { method: 'POST', body: JSON.stringify(body) });
-    const k = d.token && d.token.key;
-    const box = $('tokNewKey');
-    if (box) {
-      box.hidden = false;
-      box.innerHTML = '<div class="note">完整密钥只显示这一次，请立刻复制：</div>' +
-        '<div class="inline" style="margin-top:6px"><input id="tokNewKeyVal" readonly value="' + esc(k) + '" style="flex:1" />' +
-        '<button class="xs" id="btnTokCopy">复制</button></div>';
-      const cp = $('btnTokCopy');
-      if (cp) cp.onclick = async () => {
-        try { await navigator.clipboard.writeText(k); toast('已复制', 'ok'); }
-        catch { $('tokNewKeyVal').select(); toast('请手动复制（Ctrl+C）', 'warn'); }
-      };
-    }
-    ['tokName', 'tokQuota', 'tokExpires', 'tokModels', 'tokRpm', 'tokConc', 'tokNote'].forEach(id => { const el = $(id); if (el) el.value = ''; });
-    toast('令牌已创建', 'ok');
-    loadTokens();
-  } catch (e) { toast(e.message, 'err'); }
-  finally { b.disabled = false; }
-};
-
-if ($('btnTokReload')) $('btnTokReload').onclick = () => loadTokens();
-
-if ($('tokBody')) $('tokBody').addEventListener('click', async ev => {
-  const b = ev.target.closest('button[data-tok]');
-  if (!b) return;
-  const id = b.dataset.id, act = b.dataset.tok;
-  const tok = tokAll.find(t => t.id === id);
-  const tokLabel = tok ? (tok.name || tok.id) : id;
-  if (act === 'del' && !confirm('删除令牌「' + tokLabel + '」后，使用该 key 的客户端会立即失效。确认删除？')) return;
-  if (act === 'reset' && !confirm('把「' + tokLabel + '」的已用积分与请求数清零？\n（配额恢复到满额，用于新周期统计）')) return;
-  b.disabled = true;
-  try {
-    if (act === 'toggle') await api('tokens/' + encodeURIComponent(id) + '/toggle', { method: 'POST' });
-    else if (act === 'limits') {
-      // 单次输入「rpm/并发」而不是连弹两个 prompt：一次交互、可粘贴、易校验。
-      const cur = b.dataset.cur || '0/0';
-      const raw = prompt('设置「' + tokLabel + '」的限流\n格式：每分钟请求数/并发数（0 = 不限）\n示例：120/8', cur);
-      if (raw === null) return;
-      const parts = String(raw).split('/').map((x) => Number(String(x).trim() || 0));
-      if (parts.some((n) => !Number.isFinite(n) || n < 0)) {
-        toast('格式不对：示例 120/8（0 表示不限）', 'err');
-        b.disabled = false;
-        return;
-      }
-      const rpm = Math.floor(parts[0] || 0);
-      const conc = parts.length > 1 ? Math.floor(parts[1] || 0) : 0;
-      await api('tokens/' + encodeURIComponent(id) + '/limits', {
-        method: 'POST',
-        body: JSON.stringify({ rpm, max_concurrency: conc }),
-      });
-      toast('限流已更新：' + (rpm || '不限') + ' 次/分 · ' + (conc || '不限') + ' 并发', 'ok');
-    }
-    else if (act === 'reset') await api('tokens/' + encodeURIComponent(id) + '/reset', { method: 'POST' });
-    else if (act === 'del') await api('tokens/' + encodeURIComponent(id), { method: 'DELETE' });
-    loadTokens();
-  } catch (e) { toast(e.message, 'err'); b.disabled = false; }
-});
-
-
-/* ── QQ bot 视图（数据来自 /panel/api/qqbot/*，由面板代理到桥的本地后台）── */
-function qbNums(v) { return String(v || '').split(',').map(x => parseInt(x.trim(), 10)).filter(x => !isNaN(x)); }
-function qbStrs(v) { return String(v || '').split(',').map(x => x.trim()).filter(x => x); }
-function qbStr(v) { return (v || []).join(','); }
-// 加载兜底：字段缺失（旧后端 / 未 normalize 的默认配置）时回落到后端默认值；
-// 但 [] 和 0 都是用户可能显式设定的值，不能被兜底吃掉（否则清空后一刷新又变回来）。
-function qbStrDef(v, def) { return Array.isArray(v) ? v.join(',') : def.join(','); }
-function qbNumDef(v, def) { return Number.isFinite(v) ? v : def; }
-
-async function loadQQBot() {
-  let d;
-  try { d = await api('qqbot/state'); }
-  catch (e) {
-    if ($('qbStatus')) $('qbStatus').textContent = '桥未接入：' + (e.message || e);
-    return;
-  }
-  const c = d.config || {}, st = d.stats || {};
-  $('qbEvents').textContent = st.events ?? 0;
-  $('qbReplied').textContent = st.replied ?? 0;
-  $('qbSkipped').textContent = st.skipped ?? 0;
-  $('qbMemUsers').textContent = st.memory_users ?? 0;
-  $('qbStatus').textContent = (c.enabled ? '已启用' : '已停用') + ' · ' + (c.model || '') +
-    ' · 运行 ' + Math.floor((st.uptime_sec || 0) / 60) + ' 分钟';
-
-  $('qbPersona').value = c.system_prompt || '';
-  $('qbModel').value = c.model || '';
-  $('qbRate').value = c.rate_per_minute || 0;
-  $('qbMaxRunes').value = c.max_reply_runes || 0;
-  $('qbHist').value = c.max_history_pairs || 0;
-  $('qbActWin').value = c.activation_window_seconds || 0;
-  $('qbSilence').value = c.silence_seconds || 0;
-  $('qbGroups').value = qbStr(c.allowed_groups);
-  $('qbNoAt').value = qbStr(c.no_at_groups);
-  $('qbUsers').value = qbStr(c.allowed_users);
-  $('qbIgnored').value = qbStr(c.ignored_users);
-  $('qbActKw').value = qbStr(c.activation_keywords);
-  $('qbIntKw').value = qbStr(c.interrupt_keywords);
-  $('qbCalmKw').value = qbStrDef(c.calm_keywords, ['冷静', '安静点', '别吵']);
-  $('qbCalmSec').value = qbNumDef(c.calm_seconds, 300);
-  $('qbBotPat').value = qbStrDef(c.bot_patterns, ['bot', '机器人', '助手', 'gpt', 'ai']);
-  $('qbBotRounds').value = qbNumDef(c.bot_round_limit, 3);
-  $('qbBotCool').value = qbNumDef(c.bot_cooldown_seconds, 600);
-  $('qbEnabled').checked = !!c.enabled;
-  $('qbRequireAt').checked = !!c.require_at_in_group;
-
-  const mem = d.memory || [];
-  $('qbMemBody').innerHTML = mem.length ? mem.map(m =>
-    '<tr><td><code>' + esc(String(m.uid)) + '</code></td><td>' + esc(m.nick || '—') + '</td><td>' + m.count +
-    '</td><td>' + (m.affinity || 0) + ' <span class="note">' + esc(m.tier || '') + '</span>' +
-    '</td><td class="note">' + esc(m.last_seen || '') + '</td><td class="note">' + esc((m.notes || []).join(' / ')) +
-    '</td><td>' + esc(m.verdict || '—') + '</td>' +
-    '<td><button class="xs" data-qbforget="' + m.uid + '">忘掉</button></td></tr>').join('')
-    : '<tr><td colspan="7" class="note">还没有记忆</td></tr>';
-
-  const gates = (d.gate || []).concat((d.botguard || []).map(g => ({ key: g.key, mode: 'bot x' + g.rounds, until: g.until, hits: g.rounds })));
-  $('qbGateBody').innerHTML = gates.length ? gates.map(g =>
-    '<tr><td><code>' + esc(g.key) + '</code></td><td>' + esc(g.mode) + '</td><td class="note">' +
-    esc(g.until || '—') + '</td><td>' + (g.hits || 0) + '</td></tr>').join('')
-    : '<tr><td colspan="4" class="note">暂无状态</td></tr>';
-
-  const evs = (d.recent || []).slice().reverse();
-  $('qbEvBody').innerHTML = evs.length ? evs.map(e =>
-    '<tr><td class="note">' + esc((e.time || '').slice(11, 19)) + '</td><td>' + esc(e.type || '') + '</td><td>' +
-    (e.group || '—') + '</td><td>' + (e.user || '—') + (e.nick ? ' <span class="note">' + esc(e.nick) + '</span>' : '') +
-    '</td><td>' + (e.at ? '是' : '否') + '</td><td class="' + (e.action === 'replied' ? 'ok' : 'note') + '">' + esc(e.action || '') + '</td></tr>').join('')
-    : '<tr><td colspan="6" class="note">暂无事件</td></tr>';
-}
-
-async function saveQQBot() {
-  const btn = $('qbSave');
-  btn.disabled = true;
-  try {
-    await api('qqbot/config', { method: 'POST', body: JSON.stringify({
-      system_prompt: $('qbPersona').value,
-      model: $('qbModel').value,
-      rate_per_minute: Number($('qbRate').value || 0),
-      max_reply_runes: Number($('qbMaxRunes').value || 0),
-      max_history_pairs: Number($('qbHist').value || 0),
-      activation_window_seconds: Number($('qbActWin').value || 0),
-      silence_seconds: Number($('qbSilence').value || 0),
-      activation_keywords: qbStrs($('qbActKw').value),
-      interrupt_keywords: qbStrs($('qbIntKw').value),
-      calm_keywords: qbStrs($('qbCalmKw').value),
-      calm_seconds: Number($('qbCalmSec').value || 0),
-      bot_patterns: qbStrs($('qbBotPat').value),
-      bot_round_limit: Number($('qbBotRounds').value || 0),
-      bot_cooldown_seconds: Number($('qbBotCool').value || 0),
-      allowed_groups: qbNums($('qbGroups').value),
-      no_at_groups: qbNums($('qbNoAt').value),
-      allowed_users: qbNums($('qbUsers').value),
-      ignored_users: qbNums($('qbIgnored').value),
-      enabled: $('qbEnabled').checked,
-      require_at_in_group: $('qbRequireAt').checked,
-    })});
-    $('qbSaveHint').textContent = '已保存并热生效 ' + new Date().toLocaleTimeString();
-    await loadQQBot();
-  } catch (e) {
-    $('qbSaveHint').textContent = '保存失败：' + (e.message || e);
-  }
-  btn.disabled = false;
-}
-
-
-/* QQ bot 视图的按钮绑定（放在脚本末尾，等 DOM 就绪后一次性绑） */
-(function bindQQBotUI() {
-  const bind = () => {
-    const save = document.getElementById('qbSave');
-    if (save && !save.__bound) { save.__bound = true; save.addEventListener('click', () => saveQQBot()); }
-  };
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bind);
-  else bind();
-  // 记忆表的「忘掉」按钮走事件委托（表格是动态渲染的）
-  document.addEventListener('click', async (ev) => {
-    const uid = ev.target && ev.target.getAttribute && ev.target.getAttribute('data-qbforget');
-    if (!uid) return;
-    if (!confirm('清除 QQ ' + uid + ' 的记忆？')) return;
-    try {
-      await api('qqbot/forget', { method: 'POST', body: JSON.stringify({ uid: Number(uid) }) });
-      await loadQQBot();
-    } catch (e) { alert('失败：' + (e.message || e)); }
-  });
-})();

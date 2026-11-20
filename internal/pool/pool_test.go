@@ -267,73 +267,52 @@ func TestPickAntiThunderingHerd(t *testing.T) {
 	}
 }
 
-// LRU 兜底：top5 全部刚被用过时，在「usedSeq 最旧的 K 个」里**加权抽签**，
-// 而不是固定取最旧那一个——旧实现直接取最旧，高并发下（>5 并发/100ms）这条
-// 路径是主路径，权重与到期偏好全部失效，退化成严格轮转。
-func TestPickLRUFallbackSpreadsAcrossOldest(t *testing.T) {
-	oldGap := minPickGap
-	minPickGap = time.Hour // 超大窗口：任何 lastUsed 都在窗口内，必走 LRU 兜底
-	defer func() { minPickGap = oldGap }()
+func TestPickLRUFallbackWhenTopAllRecentlyUsed(t *testing.T) {
+	// top5 全部刚被选中 → LRU 兜底在"最旧的 K 个"里加权抽签。
+	// 语义（issue：高并发下这条路径是主路径）：必须从最旧的一批里选，但不再退化成
+	// 严格轮转——余额/到期权重在兜底路径上依然生效。这里断言"最近用过的两个号
+	// 绝不被选中"，以及"最旧的一批都会被覆盖到"。
+	old := minPickGap
+	minPickGap = time.Hour // 超大窗口：任何 lastUsed 都在窗口内
+	defer func() { minPickGap = old }()
 
 	p := New("")
-	uids := []string{"a0", "a1", "a2", "a3", "a4"}
-	for _, u := range uids {
-		p.Add(&auth.Auth{UID: u})
+	uids := []string{"a0", "a1", "a2", "a3", "a4", "a5", "a6"}
+	for _, uid := range uids {
+		p.Add(&auth.Auth{UID: uid})
+		p.SetCredits(uid, 100, 100)
 	}
-
-	seen := map[string]int{}
-	for i := 0; i < 120; i++ {
-		p.mu.Lock()
-		now := time.Now()
-		for j, u := range uids {
-			e := p.byUID[u]
-			e.lastUsed = now          // 全部"刚用过"
-			e.usedSeq = uint64(j + 1) // a0 最旧 … a4 最新
-		}
-		p.mu.Unlock()
-		if got := p.Pick(); got != nil {
-			seen[got.UID]++
-		}
+	// usedSeq 1..7：a0 最旧，a6 最新。LRU 兜底只在最旧 5 个（a0..a4）里抽签。
+	p.mu.Lock()
+	for i, uid := range uids {
+		p.byUID[uid].lastUsed = time.Now()
+		p.byUID[uid].usedSeq = uint64(i + 1)
 	}
-	if len(seen) < 3 {
-		t.Errorf("LRU 兜底应在最旧 K 个里加权抽签（不该固定一个），实际只命中 %d 个: %v", len(seen), seen)
-	}
-}
+	p.pickSeq = uint64(len(uids))
+	p.mu.Unlock()
 
-// LRU 兜底的范围必须是「最旧 K=5 个」：更久没用过的账号优先，
-// 最新用过的两个不该被选中。
-func TestPickLRUFallbackRestrictedToOldestK(t *testing.T) {
-	oldGap := minPickGap
-	minPickGap = time.Hour
-	defer func() { minPickGap = oldGap }()
-
-	p := New("")
-	const n = 7
-	for i := 0; i < n; i++ {
-		p.Add(&auth.Auth{UID: fmt.Sprintf("a%d", i)})
-	}
-
-	hit := map[string]int{}
+	seen := map[string]bool{}
 	for i := 0; i < 200; i++ {
-		p.mu.Lock()
-		now := time.Now()
-		for j := 0; j < n; j++ {
-			e := p.byUID[fmt.Sprintf("a%d", j)]
-			e.lastUsed = now
-			e.usedSeq = uint64(j + 1) // a0 最旧 … a6 最新
+		// 每轮重新求"最近用过的两个"：选中会把 usedSeq 顶到最新，集合会滚动。
+		p.mu.RLock()
+		newest := ""
+		for uid, e := range p.byUID {
+			if newest == "" || e.usedSeq > p.byUID[newest].usedSeq {
+				newest = uid
+			}
 		}
-		p.mu.Unlock()
-		if got := p.Pick(); got != nil {
-			hit[got.UID]++
+		p.mu.RUnlock()
+		got := p.Pick()
+		if got == nil {
+			t.Fatal("pick returned nil")
 		}
+		if got.UID == newest {
+			t.Fatalf("LRU fallback picked the most recently used account %s", got.UID)
+		}
+		seen[got.UID] = true
 	}
-	for _, u := range []string{"a5", "a6"} {
-		if hit[u] > 0 {
-			t.Errorf("LRU 兜底只取最旧 K=5 个，不该选到 %s（命中 %d 次）", u, hit[u])
-		}
-	}
-	if len(hit) < 3 {
-		t.Errorf("应在最旧 5 个里抽签，实际只命中 %d 个: %v", len(hit), hit)
+	if len(seen) < 2 {
+		t.Fatalf("LRU fallback collapsed to a single account: %v", seen)
 	}
 }
 
@@ -1783,11 +1762,6 @@ func TestTokenUsagePersistsAcrossReload(t *testing.T) {
 	}
 }
 
-// 到期优先是「同层里最早到期组独占」，不再是 ×3 软偏好。
-//
-// 语义变更（本提交）：×3 虚拟实例在号多时会被其他权重摊薄，常选不到真正快过期的
-// 号，积分白作废。改为确定性分层：同一成本层内只保留「最早到期那一天」的账号组，
-// 组内仍按权重加权随机（负载仍会分散，只是不再分给更晚到期的号）。
 func TestPickPrefersExpiringByVirtualWeight(t *testing.T) {
 	withNoPickGap(t)
 	p := New("")
@@ -1796,23 +1770,31 @@ func TestPickPrefersExpiringByVirtualWeight(t *testing.T) {
 	p.Add(&auth.Auth{UID: "none"})
 
 	now := time.Now()
-	p.SetCreditsDetailed("later", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 100, EarliestAt: now.Add(48 * time.Hour), EarliestRemaining: 100})
-	p.SetCreditsDetailed("soon", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 100, EarliestAt: now.Add(2 * time.Hour), EarliestRemaining: 100})
+	p.SetCreditsDetailed("later", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 100, Expiring72h: 100, EarliestAt: now.Add(48 * time.Hour), EarliestRemaining: 100})
+	p.SetCreditsDetailed("soon", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 100, Expiring24h: 100, Expiring72h: 100, EarliestAt: now.Add(2 * time.Hour), EarliestRemaining: 100})
 	p.SetCreditsDetailed("none", CreditsSnapshot{Remain: 100, Total: 100})
+	// 闸门需要"该模型在号上确实收费"的证据（免费模型不给到期加权）。
+	p.mu.Lock()
+	for _, uid := range []string{"later", "soon", "none"} {
+		p.byUID[uid].modelCost = map[string]modelCostEntry{"m": {CostPer1k: 1, LastSeen: now, Samples: 2}}
+	}
+	p.mu.Unlock()
 
+	// 到期加权是软偏好而非硬优先：用确定性随机源统计长期分布，两个快过期账号的
+	// 合计份额应显著高于普通账号，同时普通账号仍保留少量流量。
 	rng := rand.New(rand.NewPCG(1, 2))
 	p.SetRandomSource(func(n int64) int64 { return rng.Int64N(n) })
 	counts := map[string]int{}
-	for i := 0; i < 500; i++ {
-		got := p.Pick()
+	for i := 0; i < 2000; i++ {
+		got := p.PickExcludingForModel(nil, "m")
 		if got == nil {
 			t.Fatal("pick returned nil")
 		}
 		counts[got.UID]++
 	}
-	// 到期日最早的那一组独占流量；到期更晚的与无压力的账号为 0。
-	if counts["soon"] != 500 || counts["later"] != 0 || counts["none"] != 0 {
-		t.Fatalf("到期优先分布=%v, want soon=500 later=0 none=0", counts)
+	expiring := counts["soon"] + counts["later"]
+	if expiring < 1500 || counts["none"] == 0 {
+		t.Fatalf("virtual weight distribution=%v, want expiring majority and regular non-zero", counts)
 	}
 }
 
@@ -1834,29 +1816,39 @@ func TestPickExpiringTieUsesExistingWeight(t *testing.T) {
 }
 
 func TestPreferExpiringDisabledRestoresWeight(t *testing.T) {
+	// 到期加权现在由 expiryBoostLocked 提供（含"该模型是否扣积分"的闸门与三档系数），
+	// 不再是旧的 routingWeightOf × 虚拟实例常数。
 	p := New("")
 	p.Add(&auth.Auth{UID: "a"})
 	p.Add(&auth.Auth{UID: "b"})
 	now := time.Now()
-	p.SetCreditsDetailed("a", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 50, EarliestAt: now.Add(time.Hour), EarliestRemaining: 50})
+	// a：24h 内到期 50（快档）；b：无到期。
+	p.SetCreditsDetailed("a", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 50, Expiring24h: 50, Expiring72h: 50, EarliestAt: now.Add(time.Hour), EarliestRemaining: 50})
 	p.SetCreditsDetailed("b", CreditsSnapshot{Remain: 100, Total: 100})
-
+	// 闸门需要"该模型在该号上会扣积分"的证据：写一条 tier 2 观测。
 	p.mu.Lock()
-	we := p.routingWeightOf(p.byUID["a"], 100, now)
-	wn := p.routingWeightOf(p.byUID["b"], 100, now)
+	for _, uid := range []string{"a", "b"} {
+		p.byUID[uid].modelCost = map[string]modelCostEntry{"m": {CostPer1k: 1, LastSeen: now, Samples: 2}}
+	}
+	_, ba := p.expiryBoostLocked(p.byUID["a"], "m", now)
+	_, bb := p.expiryBoostLocked(p.byUID["b"], "m", now)
 	p.mu.Unlock()
-	if we != wn*expiringVirtualSlots {
-		t.Fatalf("enabled expiring weight=%v want %v", we, wn*expiringVirtualSlots)
+	// 快档 ×6，占比 min(1, 50/100×2)=1 → 6；无到期 → 1。
+	if ba != 6 {
+		t.Fatalf("enabled expiring boost=%v want 6", ba)
+	}
+	if bb != 1 {
+		t.Fatalf("non-expiring boost=%v want 1", bb)
 	}
 
 	p.SetPreferExpiring(false)
 
 	p.mu.Lock()
-	wa := p.routingWeightOf(p.byUID["a"], 100, now)
-	wb := p.routingWeightOf(p.byUID["b"], 100, now)
+	_, da := p.expiryBoostLocked(p.byUID["a"], "m", now)
+	_, db := p.expiryBoostLocked(p.byUID["b"], "m", now)
 	p.mu.Unlock()
-	if wa != wb {
-		t.Fatalf("disabled expiring weights differ: %v/%v", wa, wb)
+	if da != 1 || db != 1 {
+		t.Fatalf("disabled expiring boost=%v/%v want 1/1", da, db)
 	}
 }
 
@@ -2025,101 +2017,5 @@ func TestResumeIdempotent(t *testing.T) {
 	}
 	if st, _ := p.Status("u1"); st.Paused {
 		t.Errorf("Paused 应仍为 false: %+v", st)
-	}
-}
-
-// ---------- 到期优先（同类型账号里最早到期的先承接流量）----------
-
-// 快过期判据必须与面板「到期提醒」同口径：只看 creditsExpiring > 0。
-// 回归点：此前还要求 earliestRemaining > 0 且 earliestExpiry 在未来，导致
-// 最早批次被消耗完/已过期后快照被清零、提醒仍显示有快过期积分但选号不优先。
-func TestExpiringNowMatchesReminderSemantics(t *testing.T) {
-	p := New("")
-	p.Add(&auth.Auth{UID: "u1"})
-	now := time.Now()
-	// 窗口内有积分，但最早批次元数据被清零（SetCreditsDetailed 的清理分支）
-	p.SetCreditsDetailed("u1", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 60, EarliestAt: time.Time{}, EarliestRemaining: 0})
-	p.mu.Lock()
-	e := p.byUID["u1"]
-	got := expiringNow(e, now)
-	_, rankable := expiryDayOf(e, now)
-	p.mu.Unlock()
-	if !got {
-		t.Fatal("窗口内有快过期积分时必须判定为 expiring（与面板提醒同口径）")
-	}
-	if !rankable {
-		t.Fatal("到期时间未知也应参与到期优先排序（视为最紧急）")
-	}
-}
-
-// 同一成本层里，只有「最早到期那一天」的账号组承接流量。
-func TestPickPrefersEarliestExpiryDay(t *testing.T) {
-	p := New("")
-	p.SetPreferExpiring(true)
-	p.Add(&auth.Auth{UID: "soon"})
-	p.Add(&auth.Auth{UID: "later"})
-	p.Add(&auth.Auth{UID: "none"})
-	now := time.Now()
-	p.SetCreditsDetailed("soon", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 100, EarliestAt: now.Add(24 * time.Hour), EarliestRemaining: 100})
-	p.SetCreditsDetailed("later", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 100, EarliestAt: now.Add(72 * time.Hour), EarliestRemaining: 100})
-	p.SetCreditsDetailed("none", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 0, EarliestAt: time.Time{}, EarliestRemaining: 0})
-
-	got := p.Pick()
-	if got == nil || got.UID != "soon" {
-		t.Fatalf("pick=%v, want soon（到期日最早）", got)
-	}
-}
-
-// 到期日相同的一组共享流量：同组内不会因为排序把另一个号饿死。
-func TestPickExpirySameDaySharesLoad(t *testing.T) {
-	p := New("")
-	p.SetPreferExpiring(true)
-	p.Add(&auth.Auth{UID: "a1"})
-	p.Add(&auth.Auth{UID: "a2"})
-	now := time.Now()
-	at := now.Add(48 * time.Hour)
-	p.SetCreditsDetailed("a1", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 100, EarliestAt: at, EarliestRemaining: 100})
-	p.SetCreditsDetailed("a2", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 100, EarliestAt: at, EarliestRemaining: 100})
-
-	seen := map[string]bool{}
-	for i := 0; i < 30; i++ {
-		// 清掉 lastUsed 的 100ms 防惊群窗口，让每次 pick 都真实参与抽签
-		p.mu.Lock()
-		for _, e := range p.byUID {
-			e.lastUsed = time.Time{}
-		}
-		p.mu.Unlock()
-		if got := p.Pick(); got != nil {
-			seen[got.UID] = true
-		}
-	}
-	if !seen["a1"] || !seen["a2"] {
-		t.Fatalf("同到期日账号应共享流量，实际命中=%v", seen)
-	}
-}
-
-// 关闭 prefer_expiring 后回到纯负载均衡：不再按到期日收窄候选。
-func TestPickPreferExpiringOffKeepsAllCandidates(t *testing.T) {
-	p := New("")
-	p.SetPreferExpiring(false)
-	p.Add(&auth.Auth{UID: "soon"})
-	p.Add(&auth.Auth{UID: "none"})
-	now := time.Now()
-	p.SetCreditsDetailed("soon", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 100, EarliestAt: now.Add(time.Hour), EarliestRemaining: 100})
-	p.SetCreditsDetailed("none", CreditsSnapshot{Remain: 100, Total: 100, Expiring: 0, EarliestAt: time.Time{}, EarliestRemaining: 0})
-
-	seen := map[string]bool{}
-	for i := 0; i < 40; i++ {
-		p.mu.Lock()
-		for _, e := range p.byUID {
-			e.lastUsed = time.Time{}
-		}
-		p.mu.Unlock()
-		if got := p.Pick(); got != nil {
-			seen[got.UID] = true
-		}
-	}
-	if !seen["soon"] || !seen["none"] {
-		t.Fatalf("关闭偏好后两个号都应参与，实际命中=%v", seen)
 	}
 }

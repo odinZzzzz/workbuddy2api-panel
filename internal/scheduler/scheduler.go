@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,7 +16,6 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/balancehist"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
-	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -24,8 +24,15 @@ import (
 // 任务开关用「禁用」命名而非「启用」：零值 Config 即四类任务都启用（hours 回落默认），
 // 与引入开关前的行为逐字一致（老调用方/老测试无需改动）。
 type Config struct {
-	Pool           *pool.Pool
-	Upstream       *upstream.Client
+	Pool     *pool.Pool
+	Upstream *upstream.Client
+
+	// BalanceHistory 余额时序采样器（可选；nil = 不采样）。
+	// 挂在余额刷新之后，把本轮刷新完成后的余额记一条时序点供面板画趋势。
+	// 上游 1.17+ 没有这个能力（balancehist 是本 fork 的扩展），合并上游时
+	// 必须保留本字段与 RunBalanceRefreshNow 末尾的采样——否则面板趋势图会静默变空。
+	BalanceHistory *balancehist.Recorder
+
 	CheckinHours   []int // 默认 [9, 21]
 	TravelHours    []int // 默认 [9,21]：一趟派出 + 一趟领奖闭环
 	ActivityHours  []int // 默认 [10]
@@ -33,10 +40,6 @@ type Config struct {
 	BlackcatHours  []int // 默认 [23]：夜猫子（23:00–08:00 计数窗口）
 	GrowthHours    []int // 默认 [1]：成长任务队列（Sequential 族每日零点解锁一环，
 	// 01:00 自动扫描+执行；避开零点整防解锁竞态）
-
-	// BalanceHistory 余额时序采样器（可选；nil = 不采样）。挂在余额刷新之后，
-	// 复用同一个 5 分钟节奏，不额外打上游。供面板画趋势。
-	BalanceHistory *balancehist.Recorder
 
 	// ExpiringSoonWindow 快过期积分窗口：签到/余额刷新查余额时，把到期时间
 	// <= now+window 的套餐余额标记为"快过期"（pool 据此做最早到期优先，见
@@ -88,6 +91,17 @@ type Scheduler struct {
 	// balanceInterval 余额刷新间隔（纳秒，0=暂停）。atomic 读写：执行循环每轮读当前值，
 	// SetBalanceInterval 可任意时刻热改（面板保存配置）。
 	balanceInterval atomic.Int64
+
+	// retryMu/retries/retryWake 任务侧 429 补跑队列（内存态，语义见 retry.go）。
+	// retryWake 是「队列变了」的通知：后台循环据此立即按最近到期重算，避免睡满巡检段。
+	retryMu   sync.Mutex
+	retries   []retryItem
+	retryWake chan struct{}
+
+	// balanceMu/balanceFailStreak 余额刷新连续失败计数（uid → 轮数），只用于日志降噪：
+	// 见 noteBalanceFailure。随账号数有界，进程内自愈，不落盘。
+	balanceMu         sync.Mutex
+	balanceFailStreak map[string]int
 }
 
 // New 构建。
@@ -112,6 +126,9 @@ func New(cfg Config) *Scheduler {
 		adoptTried:    make(map[string]string),
 		rearmSchedule: make(chan struct{}, 1),
 		rearmBalance:  make(chan struct{}, 1),
+		retryWake:     make(chan struct{}, 1),
+
+		balanceFailStreak: map[string]int{},
 	}
 }
 
@@ -231,6 +248,25 @@ const (
 	taskGrowth
 )
 
+// String 任务族的日志名（错峰取消之类的诊断行要用；未登记值回落到数字，不编造名字）。
+func (k taskKind) String() string {
+	switch k {
+	case taskCheckin:
+		return "checkin"
+	case taskTravel:
+		return "travel"
+	case taskActivity:
+		return "activity"
+	case taskKeepalive:
+		return "keepalive"
+	case taskBlackcat:
+		return "blackcat"
+	case taskGrowth:
+		return "growth"
+	}
+	return fmt.Sprintf("taskKind(%d)", int(k))
+}
+
 // nextWake 返回 now 之后最近的唤醒时刻，以及该时刻需要执行的全部任务。
 // 多类任务若配到同一小时（如签到与旅行都含 9），该时刻多类任务需一并执行。
 // 已显式禁用的任务不进候选（nextFire 对其零值返回零时间，nextWake 再跳过零时点）。
@@ -287,6 +323,14 @@ func (s *Scheduler) nextWake(now time.Time) (time.Time, []taskKind) {
 	}
 	return earliest, kinds
 }
+
+// checkinBalanceGap 签到与紧随其后的余额查询之间的间隔。
+//
+// 同一个号刚写完 POST daily-checkin，紧接着打 get-user-resource 属于「同账号连打」，
+// 上游按账号维度频控——2026-11 现场：签到成功那一秒的 user-resource 就吃 429。
+// 1s 足够让频控窗口滑过；签到一天两轮、每号一次，代价可忽略。
+// 测试可置 0（其余用例不必为它付秒级等待，见 scheduler_main_test.go）。
+var checkinBalanceGap = time.Second
 
 // wakeupGraceDelay 迟到唤醒补跑的派发前网络宽限：Windows Modern Standby exit 后
 // 网络栈/DNS 1-2s 才恢复（issue #152 实测 dial tcp lookup no such host 与
@@ -398,39 +442,87 @@ func (s *Scheduler) Run(ctx context.Context) {
 	}
 }
 
-// runBatch 并行派发一批任务（同一唤醒时刻的多类任务），等全部完成返回。
-// ctx 取消时由各任务内部的可取消等待快速收尾。
+// taskStagger 同一唤醒槽内多任务族的错峰偏移（任务族 → 相对槽位起点的延迟）。
+//
+// 为什么必须错峰：整点同时派发会让**同一个号**在几秒内被签到（daily-checkin）、旅行
+// （buddy/travel）连打——上游按账号维度频控，这种"自撞"是任务侧 429 的主因（2026-11
+// 现场：09:00:01 checkin 429 → 同秒 user-resource 429 → 09:00:03 travel claim ok，
+// 同一账号 3 秒内 3 种计费调用），而 checkin_hours 与 travel_hours 默认都是 [9,21]，
+// 同槽是常态而非巧合。
+//
+// 为什么是固定偏移而不是"上一族跑完再下一族"：慢族（活跃上报 N 号 × 800ms）会把同槽
+// 其他族推迟到不可预测的时刻；固定偏移让每族的实际起点可预测、可测试。偏移只在同一
+// 槽内叠加，跨槽不累积（下一槽仍从整点起算）。
+//
+// 测试置 0（scheduler_main_test.go）：节奏由各自的专用用例显式设置并断言。
+var taskStagger = []taskStaggerEntry{
+	{taskCheckin, 0},
+	{taskTravel, 45 * time.Second},
+	{taskActivity, 90 * time.Second},
+	{taskKeepalive, 135 * time.Second},
+	{taskBlackcat, 180 * time.Second},
+	{taskGrowth, 225 * time.Second},
+}
+
+// taskStaggerEntry 单条错峰配置。
+type taskStaggerEntry struct {
+	kind  taskKind
+	delay time.Duration
+}
+
+// staggerOf 返回某任务族的错峰偏移；未登记 = 0（立刻执行）。
+func staggerOf(k taskKind) time.Duration {
+	for _, e := range taskStagger {
+		if e.kind == k {
+			return e.delay
+		}
+	}
+	return 0
+}
+
+// runBatch 派发一批任务（同一唤醒时刻的多类任务），等全部完成返回。
+// 每类一个 goroutine，各自按 staggerOf 错峰起跑后再执行任务体：慢族不再阻塞
+// 同槽其他族，同时保证同槽的任务族不会在同一秒内对同一批账号连打（见 taskStagger）。
+// ctx 取消时：尚在错峰等待的族直接放弃（下槽重来，排程本身不丢），已在执行的族由
+// 各自的 ctx 感知逻辑收尾。
 func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 	var wg sync.WaitGroup
 	for _, k := range kinds {
 		wg.Add(1)
-		defer safego.Recover("scheduler kind")
 		go func(k taskKind) {
-			defer safego.Recover("scheduler async")
 			defer wg.Done()
-			switch k {
-			case taskCheckin:
-				s.RunCheckinNow()
-			case taskTravel:
-				s.RunTravelNow()
-			case taskActivity:
-				s.runActivity(ctx)
-			case taskKeepalive:
-				s.RunKeepaliveNow()
-			case taskBlackcat:
-				s.RunBlackcatNow()
-			case taskGrowth:
-				// 成长任务队列：回调在 panel 侧异步启动（返回不等执行完），nil 未挂载则跳过。
-				s.schedMu.Lock()
-				hook := s.cfg.GrowthHook
-				s.schedMu.Unlock()
-				if hook != nil {
-					hook()
-				}
+			if d := staggerOf(k); d > 0 && !sleepCtx(ctx, d) {
+				log.Printf("scheduler: %s 错峰等待被取消（停机），本槽跳过本族", k)
+				return
 			}
+			s.runTask(ctx, k)
 		}(k)
 	}
 	wg.Wait()
+}
+
+// runTask 执行单个任务族（runBatch 在错峰之后调用；测试亦可直接驱动）。
+func (s *Scheduler) runTask(ctx context.Context, k taskKind) {
+	switch k {
+	case taskCheckin:
+		s.RunCheckinNow()
+	case taskTravel:
+		s.RunTravelNow()
+	case taskActivity:
+		s.runActivity(ctx)
+	case taskKeepalive:
+		s.RunKeepaliveNow()
+	case taskBlackcat:
+		s.RunBlackcatNow()
+	case taskGrowth:
+		// 成长任务队列：回调在 panel 侧异步启动（返回不等执行完），nil 未挂载则跳过。
+		s.schedMu.Lock()
+		hook := s.cfg.GrowthHook
+		s.schedMu.Unlock()
+		if hook != nil {
+			hook()
+		}
+	}
 }
 
 // sleepCtx 可取消的等待：ctx 取消立即返回 false（优雅停机不必等限速睡醒），
@@ -460,6 +552,8 @@ func toPoolCredits(snap upstream.ResourceSnapshot) pool.CreditsSnapshot {
 		Remain:            snap.Remain,
 		Total:             snap.Total,
 		Expiring:          snap.Expiring,
+		Expiring24h:       snap.Expiring24h,
+		Expiring72h:       snap.Expiring72h,
 		EarliestAt:        snap.EarliestAt,
 		EarliestRemaining: snap.EarliestRemaining,
 		Batches:           batches,
@@ -472,9 +566,49 @@ func toPoolCredits(snap upstream.ResourceSnapshot) pool.CreditsSnapshot {
 // 旅行已从签到剥离为独立排程（travel_hours），不再搭签到便车。
 // 末尾追加连登管家（streak.go）：可兑换档位自动兑换 + 抽奖次数自动抽完——
 // 连登兑换按天数解锁，挂在每日签到后即「到天数那天自动完成兑换→抽奖闭环」。
+// checkinRound 单轮签到统计（只为结尾那一行汇总而生，字段名即日志含义）。
+// 为什么要有汇总行：逐号行只记「这个号发生了什么」，翻日志回答不了「今天到底签成
+// 没有、有几个没签上」——而签到一天只有两轮，一行汇总的成本几乎为零。
+type checkinRound struct {
+	checked, ok, already, failed, rateLimited int
+	enterprise, balanceFailed, balanceRate    int
+}
+
+// summary 生成汇总行：全零段一律不出现（不编造"0 失败"这种冗余信息）。
+// 纯企业部署（无任何签到账号）打「无签到账号」而不是「签到 0 号（成功 0 …）」。
+func (r checkinRound) summary() string {
+	var b strings.Builder
+	b.WriteString("checkin 汇总: ")
+	if r.checked == 0 {
+		b.WriteString("无签到账号")
+	} else {
+		fmt.Fprintf(&b, "签到 %d 号（成功 %d · 已签到 %d · 未签到 %d", r.checked, r.ok, r.already, r.failed)
+		if r.rateLimited > 0 {
+			fmt.Fprintf(&b, "，其中 429 %d 已排补跑", r.rateLimited)
+		}
+		b.WriteString("）")
+	}
+	if r.enterprise > 0 {
+		fmt.Fprintf(&b, " · 企业号 %d（不签到，只刷余额）", r.enterprise)
+	}
+	if r.balanceFailed > 0 {
+		fmt.Fprintf(&b, " · 余额查询失败 %d", r.balanceFailed)
+		if r.balanceRate > 0 {
+			fmt.Fprintf(&b, "（429 %d 已排补跑）", r.balanceRate)
+		}
+	}
+	return b.String()
+}
+
+// RunCheckinNow 立即对所有账号执行签到 + 余额刷新 + 解冻。
+// 冷却中的账号也参与（签到就是为了解冻它们）；禁用账号默认跳过——
+// 若 schedule.include_disabled_in_tasks 打开则一并执行（禁用只关选号，不停保号）。
+// 旅行已从签到剥离为独立排程（travel_hours），不再搭签到便车。
+// 末尾追加连登管家（streak.go）：可兑换档位自动兑换 + 抽奖次数自动抽完——
+// 连登兑换按天数解锁，挂在每日签到后即「到天数那天自动完成兑换→抽奖闭环」。
 func (s *Scheduler) RunCheckinNow() {
-	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
+	var r checkinRound
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
 			continue
@@ -494,31 +628,52 @@ func (s *Scheduler) RunCheckinNow() {
 		// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
 		// credit_floor 判定与面板额度展示的唯一数据源）。
 		if !a.IsEnterprise() {
+			r.checked++
 			if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
 				// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
 				if upstream.IsAlreadyCheckin(err) {
+					r.already++
 					s.cfg.Pool.NoteCheckinDone(st.UID)
 					log.Printf("checkin %s: 今天已签到（幂等）", logfmt.Label(st.UID, st.Nickname))
 				} else {
+					r.failed++
+					if isSoftRateErr(err) {
+						r.rateLimited++
+					}
 					log.Printf("checkin %s: %v", logfmt.Label(st.UID, st.Nickname), err)
+					// 429：按上游的等待时长排一次补跑（见 retry.go）。其余错误不排。
+					s.noteRetryableErr(st.UID, retryCheckin, 0, err)
 				}
 				// 其余业务错误也继续走余额查询
 			} else {
 				// 首次签到成功此前静默——排查「签到到底跑没跑」时无迹可循（幂等行只在
 				// 重复触发时出现），成功也落一行。
+				r.ok++
 				s.cfg.Pool.NoteCheckinDone(st.UID)
 				log.Printf("checkin %s: 签到成功", logfmt.Label(st.UID, st.Nickname))
 			}
+			// 签到后留一点间隔再查余额：同一个号刚写完 daily-checkin 紧接着查余额属于
+			// 「同账号连打」，上游按账号维度频控（见 checkinBalanceGap）。企业号不签到，
+			// 不会走到这里。
+			if checkinBalanceGap > 0 {
+				time.Sleep(checkinBalanceGap)
+			}
+		} else {
+			r.enterprise++
 		}
-		// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次
-		// （路由口径）与逐批到期快照（展示口径）。
-		snap, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
-		if err != nil {
+		// 分桶查余额（refreshBalanceOne：窗口内到期单独标记 + 逐批到期快照，口径见
+		// 该函数注释）。429 同样排一次补跑。
+		if err := s.refreshBalanceOne(a); err != nil {
+			r.balanceFailed++
+			if isSoftRateErr(err) {
+				r.balanceRate++
+			}
 			log.Printf("user-resource %s: %v", logfmt.Label(st.UID, st.Nickname), err)
-			continue
+			s.noteRetryableErr(st.UID, retryUserResource, 0, err)
 		}
-		s.cfg.Pool.ReenableIfCredits(st.UID, snap.Remain, snap.Total)
-		s.cfg.Pool.SetCreditsDetailed(st.UID, toPoolCredits(snap))
+	}
+	if r.checked > 0 || r.enterprise > 0 {
+		log.Printf("%s", r.summary())
 	}
 	s.RunStreakBonusNow()
 }
@@ -630,6 +785,33 @@ func (s *Scheduler) RunKeepaliveNow() {
 	}
 }
 
+// refreshBalanceOne 查询单账号余额并写回池（签到收尾 / 周期刷新 / 429 补跑三处共用，
+// 保证三处的「窗口口径 + 解冻语义 + 快照写入」永远一致）。
+//
+// expiringSoon 每次现取（面板热改窗口立即生效）：签到一轮 N 个号耗时数秒，跨过窗口
+// 变更时后几个号应享受新窗口，而不是全程沿用最开头取的那一份。
+// 返回错误供调用方决定日志与是否补跑（本函数不写日志、不做策略）。
+func (s *Scheduler) refreshBalanceOne(a *auth.Auth) error {
+	snap, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, s.ExpiringSoonWindow())
+	if err != nil {
+		return err
+	}
+	s.cfg.Pool.ReenableIfCredits(a.UID, snap.Remain, snap.Total)
+	s.cfg.Pool.SetCreditsDetailed(a.UID, toPoolCredits(snap))
+	return nil
+}
+
+// balanceRefreshConcurrency 余额刷新并发上限。
+// balanceAccountDelay 同批内相邻两个账号的派发间隔（测试可置 0）。
+//
+// 为什么两者都要有：此前是「全并发 + 无间隔」= N 个号在同一秒打同一个只读端点，
+// 那正是 2026-11 现场 user-resource 全员 429 的形态。并发 2 让请求在时间上摊开，
+// 300ms 间隔再把发车点拉开——比 travel/activity 的 800ms 短，因为余额刷新是只读、
+// 且要在一轮（默认 5 分钟）内覆盖全部账号。
+const balanceRefreshConcurrency = 2
+
+var balanceAccountDelay = 300 * time.Millisecond
+
 // RunBalanceRefreshNow 并发查询余额并更新池内 credits。
 // 账号范围：默认跳过禁用账号；schedule.include_disabled_in_tasks 打开时一并刷新
 // （轮换用法下据此判断下一个该启用谁）。注意 ReenableIfCredits 对 disabled 是
@@ -638,12 +820,11 @@ func (s *Scheduler) RunKeepaliveNow() {
 // 但不做签到、不刷新 token——只让"积分"这个观测量保持新鲜。
 // 供两类入口复用：后台周期任务（StartBalanceRefresh）与面板手动全量刷新。
 func (s *Scheduler) RunBalanceRefreshNow() {
-	var wg sync.WaitGroup
-	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
-	// 并发上限：账号多时不要一次打出去几十个 RPC（上游会当成异常流量限流，
-	// 反而拖慢整轮）。6 路并发在个位数账号下等于全并行，账号多时又能兜住。
-	sem := make(chan struct{}, 6)
+	sem := make(chan struct{}, balanceRefreshConcurrency)
+	var wg sync.WaitGroup
+	var total, failed, suppressed atomic.Int32
+	first := true
 	for _, st := range s.cfg.Pool.List() {
 		if st.Disabled && !includeDisabled {
 			continue
@@ -652,25 +833,31 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		if a == nil {
 			continue
 		}
+		// 派发端限速：间隔睡在派发循环里（不占工作 goroutine），并发闸门在 sem。
+		if !first {
+			time.Sleep(balanceAccountDelay)
+		}
+		first = false
+		sem <- struct{}{}
+		total.Add(1)
 		wg.Add(1)
-		defer safego.Recover("scheduler task")
 		go func(a *auth.Auth, uid string) {
-			defer safego.Recover("scheduler async")
 			defer wg.Done()
-			sem <- struct{}{}
 			defer func() { <-sem }()
-			snap, err := s.cfg.Upstream.UserResourceDetailedWithExpiry(a, expiringSoon)
-			if err != nil {
-				log.Printf("balance %s: %v", logfmt.Label(uid, a.Nickname), err)
+			if err := s.refreshBalanceOne(a); err != nil {
+				failed.Add(1)
+				if streak := s.noteBalanceFailure(a, err); streak > 1 {
+					suppressed.Add(1)
+				}
 				return
 			}
-			s.cfg.Pool.ReenableIfCredits(uid, snap.Remain, snap.Total)
-			s.cfg.Pool.SetCreditsDetailed(uid, toPoolCredits(snap))
+			s.noteBalanceSuccess(a)
 		}(a, st.UID)
 	}
 	wg.Wait()
 	// 采样：把本轮刷新后的余额记一条时序点（供面板画趋势）。
 	// 放在 wg.Wait 之后，保证拿到的是刷新完成后的值，而不是刷新中途的快照。
+	// 这是本 fork 的扩展能力（上游 1.17+ 无 balancehist），合并上游时必须保留。
 	if s.cfg.BalanceHistory != nil {
 		snap := make(map[string]int64)
 		for _, st := range s.cfg.Pool.List() {
@@ -679,6 +866,48 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		if err := s.cfg.BalanceHistory.Append(snap); err != nil {
 			log.Printf("WARN: balance history append: %v", err)
 		}
+	}
+	s.logBalanceRound(total.Load(), failed.Load(), suppressed.Load())
+}
+
+// logBalanceRound 本轮失败汇总（一行替代 N 行）。只有一个号且是首次失败时不打——
+// 那一条明细自己已经把话说完了。
+func (s *Scheduler) logBalanceRound(total, failed, suppressed int32) {
+	if failed == 0 || (failed == 1 && suppressed == 0) {
+		return
+	}
+	msg := fmt.Sprintf("balance: 本轮 %d/%d 账号查询失败", failed, total)
+	if suppressed > 0 {
+		msg += fmt.Sprintf("，其中 %d 个连续失败只计数不重复打印", suppressed)
+	}
+	log.Printf("%s", msg)
+}
+
+// noteBalanceFailure 记录一次余额查询失败并返回该号的连续失败轮数。
+//
+// 降噪口径：连续失败只在**第 1 轮**打明细（那一轮是"新故障"，信息量最大），之后各轮
+// 只计数、由 logBalanceRound 汇总——余额刷新每 5 分钟一轮 × N 个号，一次上游限流就
+// 足以把日志刷满，反过来埋掉真正有信号的行（签到 / 旅行 / 保活 / 补跑）。恢复时由
+// noteBalanceSuccess 打一行「恢复」，所以「故障何时结束」也不会丢。
+func (s *Scheduler) noteBalanceFailure(a *auth.Auth, err error) int {
+	s.balanceMu.Lock()
+	s.balanceFailStreak[a.UID]++
+	n := s.balanceFailStreak[a.UID]
+	s.balanceMu.Unlock()
+	if n == 1 {
+		log.Printf("balance %s: %v", logfmt.Label(a.UID, a.Nickname), err)
+	}
+	return n
+}
+
+// noteBalanceSuccess 清该号的连续失败计数；此前有失败时打一行恢复。
+func (s *Scheduler) noteBalanceSuccess(a *auth.Auth) {
+	s.balanceMu.Lock()
+	n := s.balanceFailStreak[a.UID]
+	delete(s.balanceFailStreak, a.UID)
+	s.balanceMu.Unlock()
+	if n > 0 {
+		log.Printf("balance %s: 恢复（连续失败 %d 轮后）", logfmt.Label(a.UID, a.Nickname), n)
 	}
 }
 
@@ -691,7 +920,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 		return
 	}
 	s.balanceInterval.Store(int64(interval))
-	safego.Go("scheduler loop", func() {
+	go func() {
 		var logged time.Duration
 		for {
 			cur := time.Duration(s.balanceInterval.Load())
@@ -719,7 +948,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 				s.RunBalanceRefreshNow()
 			}
 		}
-	})
+	}()
 }
 
 // SetBalanceInterval 热改余额刷新间隔；<=0 表示暂停循环（面板关闭该开关时）。

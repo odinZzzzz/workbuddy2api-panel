@@ -35,7 +35,7 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.15.1-panel"
+const appVersion = "1.19.0-panel"
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -120,6 +120,7 @@ func main() {
 	p.SetCreditFloor(cfg.Pool.CreditFloor)               // 积分保底（默认 0 = 关闭）
 	p.SetWeights(cfg.Pool.IdleWeightPerHour, cfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring)
+	p.SetExpiringWindow(cfg.ExpiringSoonDur) // 三档只在窗口 ≥72h 时细分（默认 168h）
 
 	// 会话粘性路由（可配关闭）。
 	var sessRouter *session.Router
@@ -308,6 +309,37 @@ func main() {
 			}
 			return h.DegradeSnapshot()
 		},
+		// 修复阶梯运维出口：降级明细 / 一键恢复 / 段指纹记忆（人工灌库）。
+		DegradeScopes: func() []map[string]any {
+			if h == nil {
+				return nil
+			}
+			return h.DegradeScopesView()
+		},
+		DegradeClear: func(realm, seg string) int {
+			if h == nil {
+				return 0
+			}
+			return h.DegradeClear(realm, seg)
+		},
+		RepairMemory: func() []map[string]any {
+			if h == nil {
+				return nil
+			}
+			return h.RepairMemoryView()
+		},
+		RepairAdd: func(realm, seg, model, note string, level int) error {
+			if h == nil {
+				return errors.New("handler not ready")
+			}
+			return h.RepairMemoryAdd(realm, seg, model, note, level)
+		},
+		RepairRemove: func(realm, seg string) error {
+			if h == nil {
+				return errors.New("handler not ready")
+			}
+			return h.RepairMemoryRemove(realm, seg)
+		},
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
 		ProbeFile:   stateSibling(cfg.StateFile, "output_probes.json"),
@@ -354,12 +386,28 @@ func main() {
 		GlobalEnabled: cfg.Global.Enabled,
 		RealmPriority: cfg.Pool.RealmPriority,
 		ModelDenyPath: stateSibling(cfg.StateFile, "model_deny.json"),
+		// 11-128 修复阶梯：passthrough 保真模式下的分级抢救（L0 归位 / L2 拆句 /
+		// L3 搬家 / L4 局部降级）+ 段指纹记忆。degrade_ttl 为负值是"到次日 00:00"哨兵。
+		Repair: server.RepairConfig{
+			Enabled:           cfg.Repair.Enabled,
+			EnsureSystemFirst: cfg.Repair.EnsureSystemFirst,
+			SplitSystem:       cfg.Repair.SplitSystem,
+			MoveSystemToUser:  cfg.Repair.MoveSystemToUser,
+			Budget:            cfg.Repair.Budget,
+			DegradeTTL:        cfg.RepairDegradeTTLDur,
+			FallbackTTL:       cfg.RepairFallbackTTLDur,
+			FallbackThreshold: cfg.Repair.FallbackThreshold,
+			MemoryEnabled:     cfg.Repair.Memory.Enabled,
+			MemoryPath:        repairMemoryPath(cfg),
+			PreapplyAfter:     cfg.Repair.Memory.PreapplyAfter,
+		},
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go sch.Run(ctx)
 	sch.StartBalanceRefresh(ctx, cfg.BalanceRefreshInterval)
+	sch.StartRetryWorker(ctx) // 任务侧 429 补跑队列（见 internal/scheduler/retry.go）
 
 	// 启动即预热模型积分倍率表：倍率只在 FetchModels/FetchGlobalModelInfos 成功时
 	// 填充（两者均懒触发），重启后到首次 /v1/models 或面板模型页被访问之前，
@@ -494,7 +542,7 @@ func panelListenPath(listen string) string {
 //
 // 热生效范围（设计取舍）：
 //   - api_key / cooldown.soft_rate / features.sanitize_blacklist_fingerprints → livecfg 快照
-//   - pool.* → pool.SetBreaker/SetMaxInFlight/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring/SetCreditFloor
+//   - pool.* → pool.SetBreaker/SetMaxInFlight/SetSoftRateMax/SetWeights/SetCostExploreInterval/SetPreferExpiring/SetExpiringWindow/SetCreditFloor
 //   - schedule.* → scheduler.Reconfigure/SetBalanceInterval/SetExpiringSoonWindow
 //
 // 需重启（涉及监听地址、HTTP client 超时、auth_dir 等装配期依赖）：
@@ -579,6 +627,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetCreditFloor(newCfg.Pool.CreditFloor)               // 积分保底热生效（0 = 关闭）
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring)
+	p.SetExpiringWindow(newCfg.ExpiringSoonDur) // 快过期窗口热生效（0 = 关闭到期偏好）
 	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)
 	sch.Reconfigure(
 		newCfg.Schedule.CheckinHours, newCfg.Schedule.TravelHours,
@@ -618,6 +667,10 @@ func restartRequiredFields(c *Config) []string {
 	out = append(out, "session_sticky.ttl", "session_sticky.gc_interval")
 	out = append(out, "logging.request_archive_enabled", "logging.request_retention_days", "logging.request_archive_max_mb")
 	out = append(out, "server.read_timeout")
+	// repair.* 在 NewHandler 装配时固化成修复阶梯（ttl / budget / 记忆路径 / dump 目录），
+	// 之后不再读取，与 upstash / session_sticky.ttl 同类；不列出来会让面板显示「已保存」
+	// 而行为不变（与 issue #102 里 upstream.user_agent 漏列同一形态）。
+	out = append(out, "repair")
 	return out
 }
 
@@ -652,4 +705,25 @@ func listenAndServe(srv *http.Server, cert, key string) error {
 		return srv.ListenAndServeTLS(cert, key)
 	}
 	return srv.ListenAndServe()
+}
+
+// repairMemoryPath 段指纹记忆文件路径：配置非空按配置，否则与 state 文件同目录的
+// repair-memory.json（与 output_probes.json 等派生物同一处，备份/迁移只搬一个目录）。
+func repairMemoryPath(cfg *Config) string {
+	if cfg.Repair.Memory.Path != "" {
+		return cfg.Repair.Memory.Path
+	}
+	return stateSibling(cfg.StateFile, "repair-memory.json")
+}
+// repairDumpDir 全阶梯失败的现场落盘目录：配置非空按配置，空 = 不落盘（默认）。
+// 只写 system 文本与角色序列（见 internal/server/repair_dump.go），产物供离线二分。
+func repairDumpDir(cfg *Config) string {
+	if cfg.Repair.DumpDir == "" {
+		return ""
+	}
+	if filepath.IsAbs(cfg.Repair.DumpDir) {
+		return cfg.Repair.DumpDir
+	}
+	// 相对路径按 state 文件所在目录解析：与 data/ 下其它派生物同一处，备份只搬一个目录。
+	return filepath.Join(filepath.Dir(cfg.StateFile), cfg.Repair.DumpDir)
 }

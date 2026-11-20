@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -749,6 +750,59 @@ func TestChat6004WithoutResetFallsBackToBackoff(t *testing.T) {
 	}
 }
 
+// TestChat429SetsRetryAfter 全池软限流 → 429 带 Retry-After 头：
+// 冷却剩余时间本地算得出来（这里取注入的 soft_rate 基数），不告诉客户端它只能瞎撞。
+func TestChat429SetsRetryAfter(t *testing.T) {
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		return 429, `{"error_msg":"Too Many Requests"}`, false
+	})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	const soft = 90 * time.Second
+	h := NewHandler(Config{Pool: p, Upstream: up, SoftCooldown: soft})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	raw := rec.Header().Get("Retry-After")
+	secs, err := strconv.Atoi(raw)
+	if err != nil {
+		t.Fatalf("Retry-After=%q 应为整数秒: %v", raw, err)
+	}
+	if maxSec := int(soft / time.Second); secs <= 0 || secs > maxSec {
+		t.Fatalf("Retry-After=%d want (0,%d]（soft_rate 基数）", secs, maxSec)
+	}
+}
+
+// TestChat429NoRetryAfterWhenAccountStillServable 不编造等待值：只是因为 MaxRotate
+// 用完而收尾时（池里其实还有健康号），429 不带 Retry-After——此刻立刻重试才对。
+func TestChat429NoRetryAfterWhenAccountStillServable(t *testing.T) {
+	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		if authz == "Bearer at-bad" {
+			return 429, `{"error_msg":"Too Many Requests"}`, false
+		}
+		return 200, sseOK, true
+	})
+	p := testPoolWith(
+		&auth.Auth{UID: "bad", AccessToken: "at-bad", ExpiresAt: 9999999999},
+		&auth.Auth{UID: "good", AccessToken: "at-good", ExpiresAt: 9999999999},
+	)
+	p.SetCredits("bad", 2000, 0) // 高分先选：确定先撞 bad
+	h := NewHandler(Config{Pool: p, Upstream: up, SoftCooldown: time.Minute, MaxRotate: 1})
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+		strings.NewReader(`{"model":"glm-5.2","messages":[]}`)))
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if got := rec.Header().Get("Retry-After"); got != "" {
+		t.Fatalf("Retry-After=%q want 空（池内仍有健康号，等待值不成立）", got)
+	}
+}
+
 func TestChatAllUnavailableReturns503(t *testing.T) {
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 402, `{"code":1,"msg":"余额不足"}`, false
@@ -1421,7 +1475,7 @@ func TestContentBlockedStickyDegraded(t *testing.T) {
 	// 降级粘性：新请求 Active()=true，body 已被 Rewrite(Degraded)，上游首字节即 200。
 	// 但 fake 上游只对 firstCall 返回 400，之后都 200，无法区分"直达"与"重试"。
 	// 用 degrade.Active() 直接断言粘性生效。
-	if !h.degrade.Active() {
+	if !h.degrade.ActiveAny("") {
 		t.Fatal("degrade should be active after trigger")
 	}
 }
@@ -1462,7 +1516,7 @@ func TestContentBlockedCustomModeDoesNotDegrade(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "gateway_hint") {
 		t.Errorf("content_blocked should carry gateway_hint: %s", rec.Body.String())
 	}
-	if h.degrade.Active() {
+	if h.degrade.ActiveAny("") {
 		t.Error("degrade should NOT be active in custom mode")
 	}
 }
@@ -1973,7 +2027,7 @@ func TestStatusReportsDegradeWindow(t *testing.T) {
 		t.Errorf("degrade_until=%v want null", before["degrade_until"])
 	}
 
-	h.degrade.Trigger()
+	h.degrade.Trigger("cn", "seg-test")
 	after := read()
 	if after["degrade_active"] != true {
 		t.Errorf("degrade_active=%v want true", after["degrade_active"])
