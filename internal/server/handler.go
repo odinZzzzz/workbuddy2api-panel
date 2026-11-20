@@ -1775,13 +1775,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		status = http.StatusBadRequest
 	}
-	// 429 带上 Retry-After：冷却剩余时间本地算得出来（上游重置墙钟 / Retry-After 头 /
-	// soft_rate 有界退避三者之一），不告诉客户端就只能让它瞎撞。只在 429 上带——其余
-	// 状态码的 Retry-After 语义都不成立（503 是本地调度错误、400 model_unavailable 是
-	// "重试无意义"）。
-	if status == http.StatusTooManyRequests {
+	// Retry-After 覆盖 429 与 503：
+	//   429 —— 冷却剩余时间本地算得出来（上游重置墙钟 / Retry-After 头 / soft_rate 有界退避）。
+	//   503 —— 号池全不可用（全号冷却/熔断/积分保底）。不告诉客户端就只能让它瞎撞，
+	//          在"全池冷却"场景下等于把请求量放大数倍（中转站最常见的自伤方式）。
+	// 400（model_unavailable 等）属确定性失败，不给 Retry-After——那会诱导无效重试。
+	if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
 		if secs, ok := h.retryAfterSecs(ue, bareModel); ok {
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
+		} else if status == http.StatusServiceUnavailable {
+			w.Header().Set("Retry-After", retryAfterSeconds(status))
 		}
 	}
 	writeOpenAIErrorHint(w, status, code, msg, hint)

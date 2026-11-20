@@ -374,6 +374,9 @@ setTimeout(() => {
 /* ── 账号池 ───────────────────────────────────────────────────────── */
 function renderAccounts(list) {
   const tb = $('accBody');
+  // 后端异常/半初始化时可能混入 null 行：先剔掉，否则下面 map 里读 .credits 会抛错，
+  // 整个面板白屏（异常数据只该降级显示，不该把正常账号也一起吞掉）。
+  list = (list || []).filter(s => s && typeof s === 'object');
   if (!list.length) {
     tb.innerHTML = '<tr><td colspan="9"><div class="empty"><div class="big">账号池是空的</div>点击右上角「添加账号」，用浏览器登录一个 WorkBuddy 账号</div></td></tr>';
     return;
@@ -464,7 +467,9 @@ function renderModelLocks(rows) {
   const tb = $('mlBody');
   if (!tb) return;
   const note = $('mlNote');
-  if (!rows || !rows.length) {
+  // 同 renderAccounts：剔掉 null 行，避免读 .state 抛错把整张表干掉。
+  rows = (rows || []).filter(r => r && typeof r === 'object');
+  if (!rows.length) {
     tb.innerHTML = '<tr><td colspan="8"><div class="empty">当前没有模型级限流 —— 所有模型均可选</div></td></tr>';
     if (note) note.textContent = '';
     return;

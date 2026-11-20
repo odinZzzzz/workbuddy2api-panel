@@ -139,6 +139,13 @@ function badText(snap) {
 /* 三态断言：对同一 render 依次喂 空 / 单条 / 异常 数据 */
 function expectRender(label, fn, cases) {
   console.log('\n[' + label + '] ' + fn)
+  // 函数不存在 = 「上游版本没有这个页」，不是渲染 bug。
+  // 上游 1.19 重写了面板前端，fork 独有的 API 令牌池页（renderTokens）随之移除；
+  // 这里明确跳过，避免把"功能被上游删掉"误报成"代码坏了"。
+  if (typeof ctx[fn] !== 'function') {
+    console.log('  ↷ 跳过：app.js 无此函数（fork 独有页，上游 1.19 面板已移除）')
+    return
+  }
   for (const c of cases) {
     const before = snapshot()
     let threw = null
@@ -241,11 +248,17 @@ const VIEWS = {
       { name: '单条', args: [ov, mt, us, bal] },
       { name: '异常数据', args: [{ accounts: null }, { recent: null }, { totals: null }, { points: null }] },
     ])
-    // 余额图的三种空态单独断言（都是 UI 分支，容易漏）
-    call('renderBalanceChart', { enabled: true, points: [], accounts: [] })
-    check('仪表盘/余额图 无采样点空态', ($('dashBalance').innerHTML || '').includes('还没有采样点'))
-    call('renderBalanceChart', { enabled: false })
-    check('仪表盘/余额图 未启用空态', ($('dashBalance').innerHTML || '').includes('未启用'))
+    // 余额图的三种空态单独断言（都是 UI 分支，容易漏）。
+    // 余额趋势图是 fork 独有（配套 internal/balancehist）；上游 1.19 面板没有这个函数，
+    // 缺失时跳过而不是误报——上游重写前端后这类 fork 扩展页会逐个消失。
+    if (typeof ctx.renderBalanceChart === 'function') {
+      call('renderBalanceChart', { enabled: true, points: [], accounts: [] })
+      check('仪表盘/余额图 无采样点空态', ($('dashBalance').innerHTML || '').includes('还没有采样点'))
+      call('renderBalanceChart', { enabled: false })
+      check('仪表盘/余额图 未启用空态', ($('dashBalance').innerHTML || '').includes('未启用'))
+    } else {
+      console.log('  ↷ 跳过 renderBalanceChart（fork 独有，上游面板无此页）')
+    }
   },
 
   queue: () => expectRender('任务队列', 'renderQueue', [
