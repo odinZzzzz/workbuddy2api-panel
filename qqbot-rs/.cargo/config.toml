@@ -1,0 +1,7 @@
+# 交叉编译 aarch64-unknown-linux-musl：纯 Rust 无 C 依赖，直接用 rustc 自带的 rust-lld。
+# 不装 cc / musl-gcc / Android NDK。
+# 注意：linker 设成 rust-lld 后 rustc 会自动加 `-flavor gnu`，不要再手动 link-arg，
+# 否则多出来的那份会落到命令末尾被当成输入文件（unknown argument '-flavor'）。
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes"]

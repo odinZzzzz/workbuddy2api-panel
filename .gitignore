@@ -1,6 +1,7 @@
 # Auth & secrets
 auths/
 data/
+*.accepted.jsonl
 *.key
 *.pem
 *.env
@@ -55,3 +56,19 @@ start-wb2api-hidden.vbs
 
 # 表情模板渲染测试产物
 sticker-dump/
+
+# Rust 构建产物（qqbot-rs 的 target 目录，上千个编译中间件）
+qqbot-rs/target/
+qqbot-rs/*.log
+
+# qqbot 本地构建/调试运行产物（机器特定，不入库）
+qqbot/qqbot-linux-arm64-*
+qqbot/qqbot-arm64
+qqbot/*.log
+qqbot/*.log.err
+qqbot/*.png
+qqbot/adb-debug-status.json
+
+# 覆盖率临时文件
+cover*.out
+/cover-panel

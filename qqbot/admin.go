@@ -95,6 +95,8 @@ func (b *Bridge) AdminHandler() http.Handler {
 	mux.HandleFunc("GET /admin/api/archive/stats", b.adminArchiveStats)
 	mux.HandleFunc("POST /admin/api/archive/sync", b.adminArchiveSync)
 	mux.HandleFunc("POST /admin/api/selfthink/trigger", b.adminTriggerSelfThink)
+	mux.HandleFunc("POST /admin/api/score/run", b.adminScoreRun)
+	mux.HandleFunc("GET /admin/api/score/trend", b.adminScoreTrend)
 	return b.adminAuth(mux)
 }
 

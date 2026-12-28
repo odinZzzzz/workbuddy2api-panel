@@ -59,12 +59,33 @@ type pickCtx struct {
 func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	a, _ := p.pickLocked(tried, reqModel, realm)
+	return a
+}
+
+// TakeForRealm 在同一个临界区内选号和占位。成功后调用方必须 Release 一次。
+// busy 只在有账号通过了所有其它门槛、但因并发满而没选到时返回 true。
+func (p *Pool) TakeForRealm(tried map[string]bool, model, realm string) (a *auth.Auth, busy bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a, busy = p.pickLocked(tried, model, realm)
+	if a != nil && !p.acquireLocked(p.byUID[a.UID]) {
+		return nil, true
+	}
+	return a, busy
+}
+
+func (p *Pool) pickLocked(tried map[string]bool, reqModel, realm string) (*auth.Auth, bool) {
 	ctx := pickCtx{now: time.Now(), tried: tried, model: reqModel, realm: realm}
-	cands := p.candidatesLocked(ctx)
+	cands, full := p.candidatesLocked(ctx)
 	if len(cands) == 0 {
+		if full {
+			// 是并发满，不是全池冷却；此时不能为了兜底去撞冷却中的账号。
+			return nil, true
+		}
 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
-		return p.pickEarliestExpiryLocked(tried, ctx.now, realm, reqModel)
+		return p.pickEarliestExpiryLocked(tried, ctx.now, realm, reqModel), false
 	}
 	ranked, explored := p.rankLocked(ctx, cands)
 	top := ranked
@@ -79,7 +100,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 			ctx.model, ctx.realm, logfmt.Label(e.a.UID, e.a.Nickname), p.costExploreInterval)
 	}
 	p.commitLocked(e, ctx.now)
-	return e.a
+	return e.a, false
 }
 
 // candidatesLocked 候选过滤：tried / 账号级健康 / 模型级健康 / realm / 积分保底 /
@@ -87,7 +108,7 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 //
 // 惰性清理：过期的模型级冷却与成本台账在此真正删除（两者的 map 都不无限膨胀；
 // status 只读遍历天然跳过过期项，但内存条目必须有回收点）。
-func (p *Pool) candidatesLocked(ctx pickCtx) []*entry {
+func (p *Pool) candidatesLocked(ctx pickCtx) ([]*entry, bool) {
 	realmOK := func(e *entry) bool { return ctx.realm == "" || e.a.Realm() == ctx.realm }
 	healthyOf := func(e *entry) bool { return realmOK(e) && e.healthy(ctx.now) }
 	if ctx.model != "" {
@@ -97,6 +118,7 @@ func (p *Pool) candidatesLocked(ctx pickCtx) []*entry {
 	// 触底 + 收费（本地实测台账 或 上游目录倍率）即拦；免费/未知倍率不受限。
 	floorBlocked := func(e *entry) bool { return p.floorBlockedForRealmModel(e, ctx.model, ctx.realm, ctx.now) }
 	var cands []*entry
+	full := false
 	for uid, e := range p.byUID {
 		if ctx.tried != nil && ctx.tried[uid] {
 			continue
@@ -110,11 +132,12 @@ func (p *Pool) candidatesLocked(ctx pickCtx) []*entry {
 			continue // 积分保底：触底号不接实测收费模型（tier 0/1 不受限）
 		}
 		if p.inFlightFull(e) {
+			full = true
 			continue // 在途占满：跳过（max=0 不限时不触发）
 		}
 		cands = append(cands, e)
 	}
-	return cands
+	return cands, full
 }
 
 // scored 单个候选的评分结果：成本层 + 权重 + 到期档位。

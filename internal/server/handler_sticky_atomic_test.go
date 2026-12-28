@@ -19,7 +19,14 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/session"
 )
 
-// withShortStickyWait 临时缩短粘性等待预算，避免"等到满载放弃"的用例真等 5 秒。
+// 保留原测试的三返回值约定，实际取号走生产代码，额外占位断言核实租约确实生效。
+func (h *Handler) stickyTakeWithWait(ctx context.Context, uid, model string) (*auth.Auth, string, bool) {
+	var budget slotBudget
+	a, reason := budget.sticky(ctx, h.cfg.Pool, uid, model)
+	return a, reason, a != nil
+}
+
+// withShortStickyWait 临时缩短粘性等待预算。
 // 生产值不动：只在测试期间生效，函数返回时还原。
 func withShortStickyWait(t *testing.T, d time.Duration) {
 	t.Helper()

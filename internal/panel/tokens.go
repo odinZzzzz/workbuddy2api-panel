@@ -32,6 +32,7 @@ type tokenView struct {
 	RPM            int      `json:"rpm"`
 	MaxConcurrency int      `json:"max_concurrency"`
 	InFlight       int      `json:"in_flight"`
+	InFlightPeak   int      `json:"in_flight_peak"`
 }
 
 func (p *Panel) toTokenView(t tokenstore.Token, now time.Time) tokenView {
@@ -55,7 +56,7 @@ func (p *Panel) toTokenView(t tokenstore.Token, now time.Time) tokenView {
 		v.ExpiresAt = t.ExpiresAt.Format(time.RFC3339)
 	}
 	if p.cfg.Tokens != nil {
-		v.InFlight = p.cfg.Tokens.InFlight(t.ID)
+		v.InFlight, v.InFlightPeak = p.cfg.Tokens.FlightStats(t.ID)
 	}
 	return v
 }

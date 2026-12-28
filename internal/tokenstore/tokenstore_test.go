@@ -211,7 +211,7 @@ func TestAcquireConcurrency(t *testing.T) {
 	}
 }
 
-// 未配置限流的令牌走零开销路径（不限流）。
+// 未配置限流的令牌仍计数，但不限制请求。
 func TestAcquireUnlimited(t *testing.T) {
 	s, _ := Open("")
 	tok, _ := s.Create("free", 0, time.Time{}, nil, "", 0, 0)

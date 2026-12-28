@@ -130,10 +130,12 @@ type Status struct {
 	// 误以为"没记录"，实际是零值被 omitempty 省略）。
 	ConsecutiveFails int       `json:"consecutive_fails"`
 	DegradeUntil     time.Time `json:"degrade_until,omitempty"` // 连败降权截止（非零且未过 = 降权中）
-	// 运行态（不持久化）：在途请求数 + 熔断器状态。
-	InFlight     int       `json:"in_flight"`
-	BreakerFails int       `json:"breaker_fails"`
-	BreakerUntil time.Time `json:"breaker_until,omitempty"`
+	// 运行态（不持久化）：在途请求数 + 进程内峰值 + 生效上限 + 熔断器状态。
+	InFlight      int       `json:"in_flight"`
+	InFlightPeak  int       `json:"in_flight_peak"`
+	InFlightLimit int       `json:"in_flight_limit"`
+	BreakerFails  int       `json:"breaker_fails"`
+	BreakerUntil  time.Time `json:"breaker_until,omitempty"`
 }
 
 // ModelCostStatus 单个 (账号, 模型) 的成本台账行（P1-anti-monopoly 可观测性）。
@@ -281,6 +283,8 @@ type entry struct {
 	modelCost map[string]modelCostEntry
 	// inFlight 单账号在途请求数（运行态，不持久化）。用 atomic 避免 Pick 热路径拿写锁。
 	inFlight atomic.Int64
+	// inFlightPeak 单账号进程内在途峰值（运行态，不持久化）。
+	inFlightPeak atomic.Int64
 }
 
 // modelCostOf 返回该账号在指定 model 上的有效成本观测；无观测或观测过期返回 ok=false。

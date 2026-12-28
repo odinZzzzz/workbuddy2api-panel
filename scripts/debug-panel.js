@@ -139,11 +139,11 @@ function badText(snap) {
 /* 三态断言：对同一 render 依次喂 空 / 单条 / 异常 数据 */
 function expectRender(label, fn, cases) {
   console.log('\n[' + label + '] ' + fn)
-  // 函数不存在 = 「上游版本没有这个页」，不是渲染 bug。
-  // 上游 1.19 重写了面板前端，fork 独有的 API 令牌池页（renderTokens）随之移除；
-  // 这里明确跳过，避免把"功能被上游删掉"误报成"代码坏了"。
+  // 函数不存在 = 这个页不在当前版本里（不是渲染 bug）。
+  // 起点是上游 1.19 重写前端后遗留的问题，不能当成"代码坏了"误报；
+  // fork 独有的 API 令牌池页（renderTokens）已于 v1.22 恢复。
   if (typeof ctx[fn] !== 'function') {
-    console.log('  ↷ 跳过：app.js 无此函数（fork 独有页，上游 1.19 面板已移除）')
+    console.log('  ↷ 跳过：app.js 无此函数')
     return
   }
   for (const c of cases) {
@@ -170,6 +170,29 @@ const ACCOUNT = {
 const BROKEN_ACCOUNT = { uid: 'u2' } // 只有 uid：缺昵称/余额/时间
 
 const VIEWS = {
+  flight: () => {
+    const timing = { gateway_ms: 12, slot_wait_ms: 9, upstream_ms: 1200, headers_ms: 900, generation_ms: 400 }
+    const metrics = {in_flight: 4, in_flight_peak: 7, inference:{in_flight:3,in_flight_peak:6,waiting_first_frame:1,generating:1}, models: [{model:'cn:test',in_flight:3,in_flight_peak:5}],
+      global_key:{in_flight:1,in_flight_peak:2},recent:[
+        {time:'2026-12-27T10:10:00Z',model:'test',status:200,ok:true,outcome:'success',prompt_tokens:500000,ttfb_ms:1212,timing},
+        {time:'2026-12-27T10:09:00Z',model:'<invalid>',status:429,error_code:'pool_busy',outcome:'http_error'},
+        {time:'2026-12-27T10:08:00Z',status:503,error_code:'upstream_timeout',outcome:'http_error'}]}
+    call('renderFlight', {...metrics,
+      accounts:[{...ACCOUNT, nickname:'<test>',in_flight_limit:8,in_flight_peak:4}], healthy:1, auth_required:true,
+      tokens:[{name:'<app>',key:'never-display',id:'t1',max_concurrency:0,in_flight:2,in_flight_peak:3}]})
+    check('flight/summary', $('flightSummary').innerHTML.includes('启动后峰值 6') && $('flightSummary').innerHTML.includes('1 / 1'))
+    check('flight/stages', $('flightStages').textContent.includes('等位 1') && $('flightStages').textContent.includes('首帧 1') && $('flightStages').textContent.includes('生成 1'))
+    check('flight/keys', $('flightKeys').innerHTML.includes('不限') && $('flightKeys').innerHTML.includes('全局密钥') && !$('flightKeys').innerHTML.includes('never-display'))
+    check('flight/unsafe', $('flightAccounts').innerHTML.includes('&lt;test&gt;') && !$('flightRecent').innerHTML.includes('<invalid>'))
+    check('flight/ttfb', $('flightModels').innerHTML.includes('1.21s / 1.21s'))
+    check('flight/context', !$('flightAlert').hidden && call('contextTag',500000).includes('bad') && call('contextTag',300000).includes('warn') && !call('contextTag',299999))
+    check('flight/reasons', $('flightRecent').innerHTML.includes('账号并发满') && $('flightRecent').innerHTML.includes('上游响应超时'))
+    check('flight/timing', $('flightRecent').innerHTML.includes('9ms') && $('flightRecent').innerHTML.includes('1.20s') && $('flightRecent').innerHTML.includes('400ms'))
+    check('flight/no-frame', call('phaseCell',{timing:{gateway_ms:0,upstream_ms:600}}).includes('—') && call('phaseCell',{}) === '—')
+    check('flight/compact-log-cell', !call('phaseCell',{timing:{gateway_ms:3,upstream_ms:60,generation_ms:20}},false).includes('phase-bar'))
+    call('renderFlight', {})
+    check('flight/empty', $('flightAlert').hidden && $('flightRecent').innerHTML.includes('暂无数据'))
+  },
   accounts: () => expectRender('账号池', 'renderAccounts', [
     { name: '空数据', args: [[]] },
     { name: '单条', args: [[ACCOUNT]] },

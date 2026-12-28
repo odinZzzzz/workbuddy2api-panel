@@ -206,6 +206,35 @@ label.fld > .hint { display: block; font-size: 11.5px; color: var(--ink-3); marg
 
 /* ── 账号表（签名元素：健康色条 + 积分量条）───────────────────────── */
 .tbl-wrap { overflow-x: auto; }
+/* ---- 令牌页排版 ---- */
+.tok-form { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 14px; }
+.tok-form .fld { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.tok-form .fld > span { font-size: 11.5px; color: var(--ink-3); }
+.tok-form .fld > input, .tok-form .fld > select { width: 100%; }
+.tok-form .fld.wide { grid-column: span 2; }
+.tok-form .fld.act { justify-content: flex-end; }
+@media (max-width: 1180px) { .tok-form { grid-template-columns: repeat(2, minmax(0, 1fr)); } .tok-form .fld.wide { grid-column: span 2; } }
+@media (max-width: 720px) { .tok-form { grid-template-columns: 1fr; } .tok-form .fld.wide { grid-column: span 1; } }
+
+.tok-tbl { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 1060px; }
+.tok-tbl thead th {
+  position: sticky; top: 0; z-index: 1; background: var(--surface);
+  text-align: left; font-weight: 500; font-size: 11.5px; color: var(--ink-3);
+  padding: 9px 12px; border-bottom: 1px solid var(--line); white-space: nowrap;
+}
+.tok-tbl tbody td { padding: 11px 12px; border-bottom: 1px solid var(--line-soft); vertical-align: middle; }
+.tok-tbl tbody tr:hover { background: var(--surface-2, rgba(127,127,127,.04)); }
+.tok-tbl th.num, .tok-tbl td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.tok-tbl td.tok-actions { white-space: nowrap; }
+.tok-tbl td.tok-actions .xs { margin-right: 4px; }
+.tok-tbl td.tok-actions .xs:last-child { margin-right: 0; }
+.tok-tbl code.tok-key {
+  display: inline-block; max-width: 220px; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; vertical-align: bottom; font-family: var(--mono); font-size: 12px;
+}
+.tok-tbl td.tok-name { max-width: 260px; }
+.tok-tbl .ifbar { height: 4px; }
+
 .acc { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 640px; }
 .acc th {
   text-align: left; font-weight: 500; font-size: 11.5px; color: var(--ink-3);
@@ -559,8 +588,41 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   .vtabs .cnt { color: var(--ink-3); font-weight: 400; margin-left: 4px; font-variant-numeric: tabular-nums; }
   .vtabs button.on .cnt { color: var(--ink-2); }
 
+  /* 并发看板使用现有明暗主题，无第三方图表依赖。 */
+  #view-flight .box > header, #view-logs .box > header { flex-wrap: wrap; gap: 8px 12px; }
+  #view-flight .kpis { padding-bottom: 14px; }
+  #view-flight .kpi .s { white-space: normal; color: var(--ink-2); }
+  .flight-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 18px; }
+  .flight-grid .acc { min-width: 350px; }
+  .flight-grid .acc :is(th, td):not(:first-child) { text-align: right; white-space: nowrap; }
+  .flight-grid .acc :is(th, td):first-child { padding-left: 17px; }
+  .flight-grid .acc :is(th, td):last-child { padding-right: 17px; }
+  .flight-grid .clip { max-width: 24ch; }
+  .flight-grid .active { color: var(--accent); font-weight: 650; }
+  .flight-grid .full { color: var(--warn); font-weight: 650; }
+  .flight-note, .flight-alert { padding: 11px 17px; border-top: 1px solid var(--line-soft); color: var(--ink-2); font-size: 12px; }
+  .flight-alert { background: var(--warn-soft); color: var(--warn); }
+  .flight-alert.high { background: var(--bad-soft); color: var(--bad); }
+  .flight-legend { color: var(--ink-2); font-size: 12px; line-height: 1.7; padding: 0 17px 13px; }
+  .phase-bar { display: flex; overflow: hidden; height: 5px; border-radius: 5px; background: var(--line); margin-top: 6px; }
+  .phase-bar i { display: block; }
+  .phase-bar i:nth-child(1) { background: var(--accent); }
+  .phase-bar i:nth-child(2) { background: var(--warn); }
+  .phase-bar i:nth-child(3) { background: var(--ok); }
+  .flight-sub { display: block; color: var(--ink-2); font: 11px/1.45 var(--sans); margin-top: 4px; white-space: nowrap; }
+  .phase-times { display: block; font: 11.5px/1.5 var(--mono); white-space: nowrap; color: var(--ink-2); }
+  .phase-times b { color: var(--ink); font-weight: 600; }
+  @media (max-width: 1100px) { .flight-grid { grid-template-columns: minmax(0,1fr); } }
+  @media (max-width: 760px) {
+    .nav a { white-space: nowrap; }
+    .topbar { flex-wrap: wrap; padding: 10px 12px; gap: 8px; }
+    .topbar .meta, .topbar .sep { display: none; }
+    #view-flight { padding: 12px 10px 32px; }
+    #view-flight .box > header .note { white-space: normal; }
+    #view-flight .kpis { padding: 10px; }
+  }
   /* ── 请求记录表（运行日志）────────────────────────────────────────── */
-  .acc.req { min-width: 1080px; }
+  .acc.req { min-width: 1180px; }
   .acc.req th, .acc.req td { padding: 8px 10px; }
   .acc.req tbody tr { cursor: default; }
   /* 请求记录最多可读 1000 条，不限高会把下面的「运行日志」推到很远的地方。
@@ -599,6 +661,9 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <li><a href="#accounts" data-view="accounts" class="on">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="5.5" r="2.6"/><path d="M2.8 13.5c.6-2.6 2.7-4 5.2-4s4.6 1.4 5.2 4"/></svg>
         账号池</a></li>
+      <li><a href="#flight" data-view="flight">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1 9h3l2-6 3 10 2-6 1.5 2H15"/></svg>
+        并发监控</a></li>
       <li><a href="#usage" data-view="usage">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 13.5h12"/><path d="M4.5 13.5V8.2M8 13.5V3.5M11.5 13.5v-3"/></svg>
         用量</a></li>
@@ -611,6 +676,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
       <li><a href="#models" data-view="models">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 1.8 14 5v6L8 14.2 2 11V5z"/><path d="M2 5l6 3.2L14 5M8 8.2v6"/></svg>
         模型与档位</a></li>
+      <li><a href="#tokens" data-view="tokens">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="5.5" cy="10.5" r="2.5"/><path d="M7.4 8.6 13 3m-2.5 0H13v2.5"/></svg>
+        <span>令牌</span>
+      </a></li>
       <li><a href="#config" data-view="config">
         <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.9M8 12.5v1.9M1.6 8h1.9M12.5 8h1.9M3.5 3.5l1.3 1.3M11.2 11.2l1.3 1.3M12.5 3.5l-1.3 1.3M4.8 11.2l-1.3 1.3"/></svg>
         配置</a></li>
@@ -679,7 +748,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <thead><tr>
             <th class="mark" aria-hidden="true"></th>
             <th>账号</th><th>状态</th><th>积分</th>
-            <th>成功 / 失败</th><th>在途</th><th>用量</th><th>最近成功</th><th class="c-acts"></th>
+            <th>成功 / 失败</th><th>在途 / 上限</th><th>用量</th><th>最近成功</th><th class="c-acts"></th>
           </tr></thead>
           <tbody id="accBody"></tbody>
         </table>
@@ -701,6 +770,38 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <tbody id="mlBody"></tbody>
         </table>
         </div>
+      </div>
+    </section>
+
+    <section class="view" id="view-flight" hidden>
+      <div class="box">
+        <header><h3>实时并发</h3><span class="grow"></span>
+          <span class="note" id="flightStamp" role="status">读取中…</span>
+          <button class="xs" type="button" id="flightReload">刷新数据</button>
+        </header>
+        <div class="kpis k4" id="flightSummary"></div>
+        <div class="flight-legend" id="flightStages"></div>
+        <div id="flightAlert" class="flight-alert" hidden></div>
+        <div class="flight-note">峰值从本次服务启动开始统计，各行独立计算。进行中包含等位请求；模型按请求中的模型名分组，账号按实际占用计数。子令牌还包括模型列表等 API 请求。</div>
+      </div>
+      <div class="flight-grid">
+        <div class="box">
+          <header><h3>账号占用</h3><span class="grow"></span><span class="note" id="flightRealms"></span></header>
+          <div class="tbl-wrap"><table class="acc"><thead><tr><th>账号</th><th>当前</th><th>上限</th><th>峰值</th></tr></thead><tbody id="flightAccounts"></tbody></table></div>
+        </div>
+        <div class="box">
+          <header><h3>密钥占用</h3><span class="grow"></span><span class="note">不限流也统计在途</span></header>
+          <div class="tbl-wrap"><table class="acc"><thead><tr><th>令牌</th><th>当前</th><th>上限</th><th>峰值</th></tr></thead><tbody id="flightKeys"></tbody></table></div>
+        </div>
+      </div>
+      <div class="box">
+        <header><h3>模型负载</h3><span class="grow"></span><span class="note" id="flightScope"></span></header>
+        <div class="tbl-wrap"><table class="acc"><thead><tr><th>模型</th><th>当前</th><th>峰值</th><th>成功样本</th><th>首帧 P50 / P95</th><th>最长输入</th></tr></thead><tbody id="flightModels"></tbody></table></div>
+      </div>
+      <div class="box">
+        <header><h3>最近完成的请求</h3><span class="grow"></span><span class="note">显示最近 12 条</span></header>
+        <div class="tbl-wrap"><table class="acc"><thead><tr><th>开始时间</th><th>模型 / 账号</th><th>结果</th><th>输入</th><th>等位</th><th>网关 / 上游等待 / 生成</th><th>总耗时</th></tr></thead><tbody id="flightRecent"></tbody></table></div>
+        <div class="flight-note">等位包含在网关耗时内。上游等待累计各次请求至首个有效数据帧或失败；生成按首帧到读完或中断计，含传输时间。未收到首帧时不估算生成耗时。</div>
       </div>
     </section>
 
@@ -889,6 +990,76 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <table class="acc zebra">
             <thead id="usCreditHead"></thead>
             <tbody id="usCreditBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- 令牌：多 API Key 管理（形态参考 one-api / new-api 中转站） -->
+    <section class="view" id="view-tokens" hidden>
+      <div class="box">
+        <header>
+          <h3>新建令牌</h3>
+          <span class="grow"></span>
+          <span class="note">全局 api_key 始终有效，令牌是叠加通道</span>
+        </header>
+        <div class="pad">
+          <div class="tok-form">
+            <label class="fld wide"><span>名称（必填）</span>
+              <input id="tokName" placeholder="如 客户端A / 手机端" /></label>
+            <label class="fld"><span>配额积分（0=不限）</span>
+              <input id="tokQuota" type="number" min="0" step="0.01" placeholder="0" /></label>
+            <label class="fld"><span>过期日期（空=永久）</span>
+              <input id="tokExpires" type="date" /></label>
+            <label class="fld"><span>模型白名单（逗号分隔，空=全部）</span>
+              <input id="tokModels" placeholder="cn:deepseek-v4-flash, ..." /></label>
+            <label class="fld"><span>RPM（0=不限）</span>
+              <input id="tokRpm" type="number" min="0" placeholder="0" title="每分钟请求数上限" /></label>
+            <label class="fld"><span>并发（0=不限）</span>
+              <input id="tokConc" type="number" min="0" placeholder="0" title="同时在途请求上限" /></label>
+            <label class="fld"><span>备注（可空）</span>
+              <input id="tokNote" placeholder="用途说明" /></label>
+            <div class="fld act"><button class="primary" id="btnTokCreate">创建令牌</button></div>
+          </div>
+          <div id="tokNewKey" hidden style="margin-top:12px"></div>
+        </div>
+      </div>
+
+      <div class="box">
+        <header>
+          <h3>令牌列表</h3>
+          <span class="grow"></span>
+          <span class="note" id="tokCount">—</span>
+          <button class="xs" id="btnTokReload">刷新</button>
+        </header>
+        <div class="pad" style="padding-bottom:0">
+          <div class="fbar" style="flex-wrap:wrap;gap:8px;align-items:center">
+            <input id="tokSearch" placeholder="搜索名称 / 备注 / 密钥" style="min-width:220px" />
+            <select id="tokState" title="按状态筛选">
+              <option value="">全部状态</option>
+              <option value="ok">可用</option>
+              <option value="disabled">已禁用</option>
+              <option value="expired">已过期</option>
+              <option value="quota">配额用尽</option>
+            </select>
+            <select id="tokSort" title="排序">
+              <option value="created">创建时间（新→旧）</option>
+              <option value="used">已用积分（高→低）</option>
+              <option value="requests">请求数（高→低）</option>
+              <option value="name">名称（A→Z）</option>
+            </select>
+            <span class="grow"></span>
+            <button class="xs" id="btnTokCopyAll" title="复制所有可用令牌的打码前缀，便于核对">复制清单</button>
+          </div>
+        </div>
+        <div class="tbl-wrap">
+          <table class="tok-tbl">
+            <thead><tr>
+              <th>名称</th><th>密钥（打码）</th><th>状态</th>
+              <th class="num">已用 / 配额</th><th class="num">请求数</th>
+              <th>限流</th><th>过期</th><th>操作</th>
+            </tr></thead>
+            <tbody id="tokBody"></tbody>
           </table>
         </div>
       </div>
@@ -1142,7 +1313,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
           <table class="acc req">
             <thead><tr>
               <th>时间</th><th>结果</th><th>模型</th><th>账号</th>
-              <th>来源 IP</th><th>User-Agent</th>
+              <th>网关 / 上游等待 / 生成</th><th>来源 IP</th><th>User-Agent</th>
               <th class="num">耗时</th><th class="num">Token</th><th class="num">积分</th><th>请求 ID</th>
             </tr></thead>
             <tbody id="reqBody"></tbody>

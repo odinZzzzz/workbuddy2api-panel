@@ -16,6 +16,7 @@ import (
 	"github.com/linguo2625469/workbuddy2api-panel/internal/balancehist"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/pool"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -490,6 +491,7 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 	for _, k := range kinds {
 		wg.Add(1)
 		go func(k taskKind) {
+			defer safego.Recover("scheduler task " + k.String())
 			defer wg.Done()
 			if d := staggerOf(k); d > 0 && !sleepCtx(ctx, d) {
 				log.Printf("scheduler: %s 错峰等待被取消（停机），本槽跳过本族", k)
@@ -771,9 +773,16 @@ func (s *Scheduler) RunKeepaliveNow() {
 		if err := s.cfg.Upstream.RefreshToken(a); err != nil {
 			log.Printf("keepalive %s: %v", logfmt.Label(st.UID, st.Nickname), err)
 			var ue *upstream.Error
-			if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && !st.Disabled {
-				if s.cfg.Pool.NoteSessionDead(st.UID) {
-					log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+			if errors.As(err, &ue) && !st.Disabled {
+				switch ue.Kind {
+				case upstream.ErrSessionRevoked:
+					// 上游明确撤销登录会话：与聊天路径同一口径，立即标记为需重新登录。
+					s.cfg.Pool.Disable(st.UID, "session revoked: re-login required")
+					log.Printf("keepalive %s: upstream 撤销登录会话 — 标记为需重新登录", logfmt.Label(st.UID, st.Nickname))
+				case upstream.ErrSessionDead:
+					if s.cfg.Pool.NoteSessionDead(st.UID) {
+						log.Printf("keepalive %s: 连续 %d 次 12153 session dead — 禁用", logfmt.Label(st.UID, st.Nickname), pool.SessionDeadThreshold())
+					}
 				}
 			}
 			continue
@@ -842,6 +851,7 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 		total.Add(1)
 		wg.Add(1)
 		go func(a *auth.Auth, uid string) {
+			defer safego.Recover("scheduler balance refresh " + uid)
 			defer wg.Done()
 			defer func() { <-sem }()
 			if err := s.refreshBalanceOne(a); err != nil {
@@ -921,6 +931,7 @@ func (s *Scheduler) StartBalanceRefresh(ctx context.Context, interval time.Durat
 	}
 	s.balanceInterval.Store(int64(interval))
 	go func() {
+		defer safego.Recover("scheduler balance loop")
 		var logged time.Duration
 		for {
 			cur := time.Duration(s.balanceInterval.Load())

@@ -31,6 +31,7 @@ type limiter struct {
 	mu       sync.Mutex
 	hits     []time.Time // 最近 60s 内被受理的请求时刻（滑动窗口）
 	inFlight int
+	peak     int
 }
 
 // Acquire 尝试为令牌放行一次请求。
@@ -56,14 +57,12 @@ func (s *Store) Acquire(id string) (func(), error) {
 	}
 	s.mu.Unlock()
 
-	if rpm <= 0 && maxConc <= 0 {
-		return func() {}, nil // 未配置限流：零开销路径
-	}
-
 	lim.mu.Lock()
 	defer lim.mu.Unlock()
-	now := time.Now()
+	// 不限流只跳过限制判断，仍计入当前并发和峰值，热调限额不会遗漏已有请求。
+	var now time.Time
 	if rpm > 0 {
+		now = time.Now()
 		cutoff := now.Add(-time.Minute)
 		kept := lim.hits[:0]
 		for _, h := range lim.hits {
@@ -83,6 +82,9 @@ func (s *Store) Acquire(id string) (func(), error) {
 		lim.hits = append(lim.hits, now)
 	}
 	lim.inFlight++
+	if lim.inFlight > lim.peak {
+		lim.peak = lim.inFlight
+	}
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -97,15 +99,21 @@ func (s *Store) Acquire(id string) (func(), error) {
 
 // InFlight 返回令牌当前在途请求数（面板展示用）。
 func (s *Store) InFlight(id string) int {
+	current, _ := s.FlightStats(id)
+	return current
+}
+
+// FlightStats 返回令牌当前在途数与进程内峰值（面板展示用）。
+func (s *Store) FlightStats(id string) (current, peak int) {
 	s.mu.Lock()
 	lim := s.limiters[id]
 	s.mu.Unlock()
 	if lim == nil {
-		return 0
+		return 0, 0
 	}
 	lim.mu.Lock()
 	defer lim.mu.Unlock()
-	return lim.inFlight
+	return lim.inFlight, lim.peak
 }
 
 // SetLimits 更新令牌限流配置（rpm / 并发上限；0 = 不限）。

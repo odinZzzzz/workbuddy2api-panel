@@ -312,24 +312,22 @@ func (p *Pool) SetStore(s StoreSnapshotter) {
 	p.store = s
 }
 
-// RestoreFromSnapshot 择新恢复：比较本地 state.json 与 Redis 快照，采用较新者。
-// 无快照、快照无 savedAt、或本地不存在/不可读时，都会被判定为"本地优先/跳过快照"，
-// 同时打一条恢复来源日志。必须在 SyncToDir 之前调用（SyncToDir 只增删不入值）。
 // Acquire 为 uid 占一个在途名额（会话粘性命中后调用）；池上限内返回 true。
 // 名额用 entry.inFlight 原子自增，满额返回 false。上限按账号 realm 分档
 // （global 档 maxInFlightGlobal，P1-1；未设置回落 maxInFlight）。
 func (p *Pool) Acquire(uid string) bool {
 	p.mu.RLock()
-	e, ok := p.byUID[uid]
-	if !ok {
-		p.mu.RUnlock()
-		return false
-	}
+	defer p.mu.RUnlock()
+	e := p.byUID[uid]
+	return e != nil && p.acquireLocked(e)
+}
+
+// acquireLocked 至少持读锁；与写锁内的选号 + 占位互斥，避免中途被抢名额。
+func (p *Pool) acquireLocked(e *entry) bool {
 	limit := p.inFlightLimit(e)
-	p.mu.RUnlock()
 	if limit <= 0 {
 		// 不限：计数仍累加（供状态观测），但永不拒绝。
-		e.inFlight.Add(1)
+		p.recordInFlightPeak(e, e.inFlight.Add(1))
 		return true
 	}
 	for {
@@ -338,7 +336,20 @@ func (p *Pool) Acquire(uid string) bool {
 			return false
 		}
 		if e.inFlight.CompareAndSwap(cur, cur+1) {
+			p.recordInFlightPeak(e, cur+1)
 			return true
+		}
+	}
+}
+
+func (p *Pool) recordInFlightPeak(e *entry, current int64) {
+	for {
+		peak := e.inFlightPeak.Load()
+		if peak >= current {
+			return
+		}
+		if e.inFlightPeak.CompareAndSwap(peak, current) {
+			return
 		}
 	}
 }

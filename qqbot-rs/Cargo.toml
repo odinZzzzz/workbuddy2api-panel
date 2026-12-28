@@ -1,0 +1,15 @@
+[package]
+name = "qqbot-rs"
+version = "0.1.0"
+edition = "2021"
+description = "QQ bot 的 Rust 底层与工具 sidecar：JSON / DSML 解析 / ΔState / 优先队列 / 受控执行"
+
+[[bin]]
+name = "qqbot-rs"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"

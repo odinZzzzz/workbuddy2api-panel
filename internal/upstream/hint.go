@@ -57,6 +57,12 @@ func GatewayHint(kind ErrKind, msg string, ctx HintContext) string {
 		return "account-level fault at upstream (auth/quota state); the gateway will rotate or disable this account"
 	case ErrSessionDead:
 		return "account session expired at upstream; the account is disabled until re-login"
+	case ErrSessionRevoked:
+		return "upstream revoked this account's login session; re-login required (retrying or switching accounts will not help)"
+	case ErrModelOffline:
+		return "upstream reports this model is temporarily offline; retry later or choose another model"
+	case ErrModelUnsupported:
+		return "upstream rejected this model's backend configuration; choose another model"
 	case ErrHardCredit:
 		return "account credits exhausted at upstream; waiting for daily check-in to restore"
 	case ErrModelBlocked:

@@ -28,6 +28,11 @@ func IsEmptyStreamError(err error) bool { return errors.Is(err, errEmptyStream) 
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
 func Aggregate(r io.Reader) (map[string]any, error) {
+	return AggregateTimed(r, nil)
+}
+
+// AggregateTimed 只在收到首个有效 SSE 数据事件时回调；不额外缓冲或二次解析大响应。
+func AggregateTimed(r io.Reader, firstFrame func()) (map[string]any, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		id, model     string
@@ -156,6 +161,9 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 				if json.Unmarshal([]byte(payload), &chunk) == nil {
 					// 有效事件计数：仅 JSON 解析成功的数据帧计入（解析失败沿用静默 continue）。
 					validEvents++
+					if validEvents == 1 && firstFrame != nil {
+						firstFrame()
+					}
 					if v, ok := chunk["id"].(string); ok && id == "" {
 						id = v
 					}

@@ -476,8 +476,9 @@ func TestNewHandlerSoftCooldownDefault(t *testing.T) {
 	}
 }
 
-// TestChatStickyFollowsFinalSuccess 端到端验证 D4：粘性号失败换号成功后，会话绑定收敛到成功号。
-func TestChatStickyFollowsFinalSuccess(t *testing.T) {
+// TestChatStickyKeepsBindingOnTransientFailure 粘性号本次上游 500（临时故障）→ 本单借号完成，
+// 绑定保持原账号不变（v1.20：临时故障不再导致永久改绑，避免作废 prompt cache 前缀）。
+func TestChatStickyKeepsBindingOnTransientFailure(t *testing.T) {
 	st := newBindStore()
 	sess := session.New(session.Config{
 		TTL:       time.Minute,
@@ -509,9 +510,9 @@ func TestChatStickyFollowsFinalSuccess(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
 	}
-	// 绑定必须收敛到最终成功的 good。
-	if uid, ok := st.lastUID("conv-1"); !ok || uid != "good" {
-		t.Fatalf("sticky binding should follow final success to good, got %s ok=%v (binds=%v)", uid, ok, st.binds)
+	// 临时 500 不改绑：绑定必须仍是 bad。
+	if uid, ok := st.lastUID("conv-1"); !ok || uid != "bad" {
+		t.Fatalf("transient 500 must keep original binding bad, got %s ok=%v (binds=%v)", uid, ok, st.binds)
 	}
 }
 
@@ -901,7 +902,16 @@ func TestChatHTTP4xxClientDoesNotPenalize(t *testing.T) {
 }
 
 func TestModelsEndpoint(t *testing.T) {
-	h := NewHandler(Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}), Upstream: upstream.New()})
+	// 用模拟上游：旧版这里用真实 upstream.New() + 假 token 访问外网，上游一改鉴权就红。
+	dynamicModelsCache.Lock()
+	dynamicModelsCache.ids = nil
+	dynamicModelsCache.fetched = time.Time{}
+	dynamicModelsCache.lastFail = time.Time{}
+	dynamicModelsCache.Unlock()
+	up := newFakeUpstream(t, func(string) (int, string, bool) {
+		return 200, `{"code":0,"data":{"models":[{"id":"glm-5.2"},{"id":"glm-5.3"},{"id":"deepseek-v4.1-flash"},{"id":"minimax-m3.1-flash"},{"id":"space-bunny"}]}}`, false
+	})
+	h := NewHandler(Config{Pool: testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999}), Upstream: up})
 	req := httptest.NewRequest("GET", "/v1/models", nil)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

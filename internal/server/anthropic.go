@@ -515,6 +515,9 @@ func (w *anthropicWriter) WriteHeader(code int) {
 	w.status = code
 	if code != http.StatusOK {
 		w.passthrough = true
+		if retry := w.header.Get("Retry-After"); retry != "" {
+			w.dst.Header().Set("Retry-After", retry)
+		}
 		w.errStatus = code // 先不写头：等 finish() 改写成 Anthropic 信封
 	}
 }

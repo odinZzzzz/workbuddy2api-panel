@@ -416,15 +416,16 @@ func (p *Pool) AvailableUIDsForModel(model string) []string {
 func (p *Pool) StickyAvailableUIDsForModel(model string) []string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	now := time.Now()
 	uids := make([]string, 0, len(p.byUID))
 	for uid, e := range p.byUID {
-		if !e.healthyForModel(now, model) {
-			continue
-		}
-		// 积分保底：触底 + 收费模型时该号确实出不了票（持续语义，不是瞬时忙），
-		// 与 PickByUIDForModel 的判据保持一致，避免"校验说有效、取号却 nil"的抖动。
-		if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
+		// 校验绑定是否还有意义时，只排除「不随时间自愈」的永久不可用（禁用/暂停）。
+		//
+		// 冷却 / 熔断 / 6004 模型限额 / 积分保底**都算绑定仍有效**：它们各有明确到期时刻，
+		// 到点自动恢复。若把它们当作失效，就等于「号一冷却就把会话改绑」——而目标是
+		// 一个会话钉死一个号，改绑会作废上游 prompt cache 的整个前缀。
+		// 这一单能不能接由 PickByUIDForModelReason 在实际取号时判（返回 cooling/floor，
+		// handler 保留绑定、回落本次）。
+		if e.disabled || e.paused {
 			continue
 		}
 		uids = append(uids, uid)
@@ -442,34 +443,65 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	return a
 }
 
-// 粘性取号的失败原因。handler 依此决定「解绑改号」还是「原地退避等待」：
-//   - StickyMiss       账号不在池里（被移除）→ 解绑
-//   - StickyUnhealthy  冷却/熔断/禁用/该模型 6004 限额 → 解绑（持续语义）
-//   - StickyFloor      积分保底触底且收费 → 解绑（持续语义，回血前无解）
-//   - StickyBusy       仅在途名额占满 → **不解绑**，退避后重取同一个号
+// 粘性取号的失败原因。handler 依此决定「解绑改号」还是「保留绑定、只回落本次」：
 //
-// 把 StickyBusy 单列出来的原因见 StickyAvailableUIDsForModel 的注释：在途占满是
-// 毫秒级状态，拿它改绑会作废上游 prompt cache 前缀。
+// 解绑（账号对这个会话永久失去意义）：
+//   - StickyMiss      账号不在池里（被移除）
+//   - StickyDisabled  账号被禁用 / 暂停选号（不随时间自愈，要靠人工 revive）
+//
+// **保留绑定**（都是「此刻不能接这一单」，不是「这个号废了」）：
+//   - StickyCooling   账号冷却 / 熔断 / 该模型 6004 限额
+//   - StickyFloor     积分保底触底（免费模型仍可用，而绑定是按会话存的、不分模型）
+//   - StickyBusy      仅在途名额占满
+//
+// 为什么把冷却类从「解绑」改成「保留」：目标是**一个会话钉死一个号**。冷却有明确到期
+// 时刻（until / breakerUntil / modelCooldowns），到点就自动恢复；为了一段可自愈的时间
+// 去改绑，换来的是上游 prompt cache 前缀整体作废 + 下一次请求全量重算——代价远大于
+// 「这一单临时借别的号」。绑定留着，冷却结束后自然回到原号。
+//
+// 注意 StickyFloor 也保留：绑定只按会话键存（不区分模型），若因收费模型触底就解绑，
+// 同一会话改用免费模型时也会丢掉原来的绑定，得不偿失。
 const (
-	StickyOK        = ""
-	StickyMiss      = "missing"
-	StickyUnhealthy = "unhealthy"
-	StickyFloor     = "floor"
-	StickyBusy      = "inflight"
+	StickyOK       = ""
+	StickyMiss     = "missing"
+	StickyDisabled = "disabled"
+	StickyCooling  = "cooling"
+	StickyFloor    = "floor"
+	StickyBusy     = "inflight"
 )
 
 // PickByUIDForModelReason 同 PickByUIDForModel，但把「取不到」的原因一并返回，
-// 供会话粘性区分瞬时忙（应等待）与持续不可用（应改绑）。
+// 供会话粘性区分「此刻忙/冷却」（保留绑定）与「这个号废了」（解绑）。
 func (p *Pool) PickByUIDForModelReason(uid, model string) (*auth.Auth, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.pickUIDLocked(uid, model)
+}
+
+// TakeByUIDForModel 与轮转分支一样，判定绑定有效性和占位之间不释放锁。
+func (p *Pool) TakeByUIDForModel(uid, model string) (*auth.Auth, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	a, reason := p.pickUIDLocked(uid, model)
+	if a != nil && !p.acquireLocked(p.byUID[uid]) {
+		return nil, StickyBusy
+	}
+	return a, reason
+}
+
+func (p *Pool) pickUIDLocked(uid, model string) (*auth.Auth, string) {
 	e, ok := p.byUID[uid]
 	if !ok {
 		return nil, StickyMiss
 	}
 	now := time.Now()
+	// 禁用/暂停单独先判：这是唯一「不随时间自愈」的不可用，必须解绑。
+	if e.disabled || e.paused {
+		return nil, StickyDisabled
+	}
 	if !e.healthyForModel(now, model) {
-		return nil, StickyUnhealthy
+		// 走到这里只剩冷却/熔断/6004 模型限额——都有到期时刻，绑定保留。
+		return nil, StickyCooling
 	}
 	// 积分保底（粘性路径）：与 pick 的 floorBlocked 同判据——触底 + 收费即拦
 	// （判据含上游目录倍率兜底，realm 取账号所属域——粘性号已确定，无需外部传入）。
@@ -657,6 +689,11 @@ func (p *Pool) List() []Status {
 }
 func (p *Pool) statusOf(uid string, e *entry) Status {
 	now := time.Now()
+	inFlight := e.inFlight.Load()
+	inFlightPeak := e.inFlightPeak.Load()
+	if inFlightPeak < inFlight {
+		inFlightPeak = inFlight
+	}
 	st := Status{
 		UID: uid,
 		// 限额台账（issue #36）：仅「带解析时间 6004 的模型级软冷却」仍在生效时非空，
@@ -690,7 +727,9 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		ModelCosts:               p.modelCostsStatusLocked(e, now),
 		ConsecutiveFails:         e.consecutiveFails,
 		DegradeUntil:             e.degradeUntil,
-		InFlight:                 int(e.inFlight.Load()),
+		InFlight:                 int(inFlight),
+		InFlightPeak:             int(inFlightPeak),
+		InFlightLimit:            p.inFlightLimit(e),
 		BreakerFails:             e.fails,
 		BreakerUntil:             e.breakerUntil,
 	}

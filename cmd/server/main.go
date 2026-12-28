@@ -35,7 +35,10 @@ import (
 )
 
 // appVersion 网关版本（fork 版：面板 + 任务体系），透出到 /panel/api/overview。
-const appVersion = "1.19.0-panel"
+const appVersion = "1.24.1-panel"
+
+// buildTime 编译期注入（-ldflags "-X main.buildTime=..."），/version 透出。
+var buildTime = ""
 
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
@@ -76,6 +79,10 @@ func main() {
 		}
 	}
 
+	blockedModels, err := server.LoadModelBlocklist(stateSibling(cfg.StateFile, "blocked_models.json"))
+	if err != nil {
+		log.Fatalf("load model blocklist: %v", err)
+	}
 	auths, err := auth.LoadDir(cfg.AuthDir)
 	if err != nil {
 		log.Fatalf("load auths: %v", err)
@@ -303,6 +310,9 @@ func main() {
 		StickyCount:     sessCount,
 		Version:         appVersion,
 		Live:            live,
+		ModelVisible: func(realm, model string) bool {
+			return h != nil && h.ModelVisible(realm, model)
+		},
 		DegradeStatus: func() (bool, time.Time) {
 			if h == nil {
 				return false, time.Time{}
@@ -386,6 +396,24 @@ func main() {
 		GlobalEnabled: cfg.Global.Enabled,
 		RealmPriority: cfg.Pool.RealmPriority,
 		ModelDenyPath: stateSibling(cfg.StateFile, "model_deny.json"),
+		BlockedModels: blockedModels,
+		Build: server.BuildInfo{
+			Version:   appVersion,
+			BuildTime: buildTime,
+			Features: []string{
+				"sticky_keep_binding_on_transient",
+				"session_revoked_detection",
+				"realm_scoped_model_deny",
+				"model_offline_11166",
+				"model_unavailable_prune",
+				"apikey_tokens_ui",
+				"realm_model_blocklist",
+				"concurrency_dashboard",
+				"lightweight_flight_poll_10s",
+				"atomic_slot_wait_500ms",
+				"request_phase_timing",
+			},
+		},
 		// 11-128 修复阶梯：passthrough 保真模式下的分级抢救（L0 归位 / L2 拆句 /
 		// L3 搬家 / L4 局部降级）+ 段指纹记忆。degrade_ttl 为负值是"到次日 00:00"哨兵。
 		Repair: server.RepairConfig{

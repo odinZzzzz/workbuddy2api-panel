@@ -901,8 +901,11 @@ func runLibraryRead(p *Panel, a *auth.Auth) (string, error) {
 // runBlackCat 完成 black_cat（夜猫子，夜间 23:00–08:00 计数）。
 // 判据 = 夜间窗口内 glm-5.2 真实对话 + chat 事件上报（WorkBuddy-Daily 实测口径）。
 // 窗口外不做（提示等排程）；网关 blackcat_hours（默认 23 点）排程会自动补足。
+// blackCatNow 夜间窗口判定的时间源（测试可替换，覆盖白天/夜间分支）。
+var blackCatNow = time.Now
+
 func runBlackCat(p *Panel, a *auth.Auth) (string, error) {
-	if !upstream.InNightWindow(time.Now()) {
+	if !upstream.InNightWindow(blackCatNow()) {
 		return "当前不在 23:00–08:00 计数窗口，行为不计分；网关会在每日 23 点自动补足", nil
 	}
 	need, err := p.cfg.Upstream.BlackcatNeed(a)

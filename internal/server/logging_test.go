@@ -255,15 +255,12 @@ func TestRequestMetricsDetectsStreamErrorFrame(t *testing.T) {
 	}
 }
 
-func TestParseModelFromBody(t *testing.T) {
-	if got := parseModelFromBody([]byte(`{"model":"deepseek-v4-flash","stream":true}`)); got != "deepseek-v4-flash" {
-		t.Errorf("got %q", got)
+func TestChatStatUsesParsedModel(t *testing.T) {
+	if st := newChatStat(time.Now(), "deepseek-v4-flash", true); st.model != "deepseek-v4-flash" || st.mode != "stream" {
+		t.Fatalf("stream stat: %+v", st)
 	}
-	if got := parseModelFromBody([]byte(`{}`)); got != "-" {
-		t.Errorf("got %q want -", got)
-	}
-	if got := parseModelFromBody([]byte(`not json`)); got != "-" {
-		t.Errorf("got %q want -", got)
+	if st := newChatStat(time.Now(), "", false); st.model != "-" || st.mode != "sync" {
+		t.Fatalf("sync stat: %+v", st)
 	}
 }
 
@@ -417,9 +414,10 @@ func TestChatLogsStreamRow(t *testing.T) {
 	}
 }
 
-func TestChatLogsSyncRowTTFBDash(t *testing.T) {
+func TestChatLogsSyncRowMeasuresUpstreamFirstFrame(t *testing.T) {
 	withChatLog(t)
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
+		time.Sleep(3 * time.Millisecond)
 		return 200, sseOK, true
 	})
 	h := NewHandler(Config{
@@ -434,7 +432,10 @@ func TestChatLogsSyncRowTTFBDash(t *testing.T) {
 			t.Fatalf("code=%d", rec.Code)
 		}
 	})
-	for _, want := range []string{"| sync |", "| 200 |", "TTFB=-", "tok=1"} {
+	if strings.Contains(out, "TTFB=-") {
+		t.Fatalf("sync response must measure its upstream first frame: %s", out)
+	}
+	for _, want := range []string{"| sync |", "| 200 |", "TTFB=", "tok=1"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("sync row missing %q:\n%s", want, out)
 		}

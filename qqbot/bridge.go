@@ -28,9 +28,10 @@ type Bridge struct {
 	cfgPtr atomic.Pointer[Config]
 	client *http.Client
 
-	mu       sync.Mutex
-	sessions map[string]*session
-	limits   map[int64]*bucket
+	scoreRunMu sync.Mutex // serialize scheduled/manual score batches
+	mu         sync.Mutex
+	sessions   map[string]*session
+	limits     map[int64]*bucket
 
 	// 失败计数（原子）：模型调用失败 / 发送失败。
 	// 之前只在日志里，出了问题只能翻文件；现在 /admin/api/state 直接能看。
@@ -58,7 +59,9 @@ type Bridge struct {
 	// nil = 未启用（沿用逐消息 safeGo 的旧路径）；P2 起由 StartLoop 同时填充。
 	loopQ          chan loopSignal
 	loQ            chan loopSignal
-	reflectPending bool // b.mu 保护：低优先任务等待和执行期间最多一个
+	videoTasks     map[videoTaskKey]time.Time // b.mu protects recently accepted original video tasks
+	failAlerts     map[string]time.Time       // b.mu 保护：失败告警冷却桶
+	reflectPending bool                       // b.mu 保护：低优先任务等待和执行期间最多一个
 }
 
 type chatMsg struct {
@@ -259,7 +262,7 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") ||
-			strings.HasPrefix(u, "base64://") || strings.HasPrefix(u, "data:") {
+			strings.HasPrefix(u, "base64://") || strings.HasPrefix(u, "data:") || isBareImageName(u) {
 			visionURLs = append(visionURLs, u)
 		}
 		if len(visionURLs) >= 2 {
@@ -321,6 +324,10 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if b.duplicateVideoNotice(&ev, atBot) {
+		log.Printf("[qqbot] skip: duplicate_video_parser group=%d user=%d message_id=%d", ev.GroupID, ev.UserID, ev.MessageID)
+		return
+	}
 	key := chatKey(&ev, b.cfg().ScopePerUser())
 	name := displayName(&ev)
 
@@ -477,6 +484,7 @@ func (b *Bridge) handleEvent(w http.ResponseWriter, r *http.Request) {
 	}
 	// 用户 worker 只服务用户消息，自省在独立 worker，互不阻塞。
 	// enqueueUser 在 loop 未启动时自动回退到旧的 safeGo("reply") 路径（测试/降级）。
+	b.noteVideoTask(&ev)
 	b.enqueueUser(replySignal(&ev, key, name, text, rawText, atTargets, prompt, visionURLs))
 }
 
@@ -527,15 +535,17 @@ const fallbackReplyText = "刚才网有点卡，本王没接上话，等下再�
 func (b *Bridge) reply(ev *Event, key, name, text, historyText string, atTargets []int64, prompt string, images []string) {
 	// 生成开始时间：发送前二次分析拿它当基准，判断这期间有没有新消息。
 	startedAt := time.Now()
-	fallback := false
+	// QQ 历史链接可能缺 rkey；优先取受限本地缓存内联，不让上游重新抓过期URL。
+	images = b.recoverQQImages(ev, images)
 	answer, err := b.chat(key, ev, text, historyText, atTargets, prompt, images)
 	if err != nil {
 		b.chatFailures.Add(1)
-		log.Printf("[qqbot] chat failed key=%s user=%s: %v", key, name, err)
-		answer = fallbackReplyText
-		fallback = true
+		log.Printf("[qqbot] chat failed key=%s user=%s elapsed_ms=%d bucket=%s: %v", key, name, time.Since(startedAt).Milliseconds(), errorBucket(err), err)
+		// 不再往会话里发"网有点卡"式兜底：刷屏且掩盖原因。改私聊告警主人。
+		b.alertFailure("generation_error", key, name, ev, err)
+		return
 	}
-	answer = stripStageDirections(answer)
+	answer = stripStageDirections(stripTextToolCalls(answer))
 	answer = stripMarkdown(answer)
 	// 含分享码的回复**不截断**：码被切掉一位就等于废码（用户反馈过 "6L…"）。
 	if codePattern.MatchString(answer) {
@@ -544,30 +554,52 @@ func (b *Bridge) reply(ev *Event, key, name, text, historyText string, atTargets
 		answer = truncateRunes(answer, b.cfg().MaxReplyRunes)
 	}
 	if strings.TrimSpace(answer) == "" {
-		answer = fallbackReplyText
-		fallback = true
+		// 清洗后为空同样视作失败：回一句空话比不回更糟，而且必须让主人知道。
+		log.Printf("[qqbot] empty answer key=%s user=%s message_id=%d elapsed_ms=%d", key, name, ev.MessageID, time.Since(startedAt).Milliseconds())
+		b.alertFailure("empty_after_cleanup", key, name, ev, nil)
+		return
+	}
+	// 老话术可能被历史上下文学回：只过滤整句，不拦解释这句话的正常回答。
+	switch normalizeEcho(answer) {
+	case "本王走神了再说一遍", "刚想动手查话没组织好你再说一遍", normalizeEcho(fallbackReplyText):
+		b.chatFailures.Add(1)
+		log.Printf("[qqbot] stale fallback suppressed key=%s message_id=%d", key, ev.MessageID)
+		b.alertFailure("stale_fallback", key, name, ev, fmt.Errorf("模型输出旧兜底整句"))
+		return
+	}
+	// 复读闸门：把对方原话原样发回去等于承认自己坏掉了（实测出现过）。
+	if isEchoOfUser(answer, historyText) {
+		log.Printf("[qqbot] 回复与用户原话完全相同，丢弃 key=%s user=%s: %s", key, name, truncateRunes(answer, 60))
+		b.alertFailure("echo_of_user", key, name, ev, nil)
+		return
 	}
 	// 日志截断放宽到 400：120 太短，长回复（赛季任务/改枪码）在日志里看不出是否完整，
 	// 排查"发出去没/截断没"时反而要重启改代码。400 足够看清结构又不至于刷屏。
 	// 发送前二次分析：生成要几秒到十几秒，这期间群里可能已经抢答/改口/换话题。
 	// 只在确有新消息时才问（安静时零成本）；含分享码的回复由 stillFits 内部跳过。
-	if !fallback {
-		if fresh := b.gate.MessagesSince(chatKey(ev, false), startedAt); len(fresh) > 0 {
-			if !b.stillFits(answer, fresh) {
-				b.state.note(RecentEvent{Time: time.Now(), Type: ev.MessageType, Group: ev.GroupID,
-					User: ev.UserID, Nick: name, Runes: len([]rune(answer)), Action: "recheck_dropped"})
-				b.trace.Write(TraceDropped, key, ev.UserID, "recheck_dropped", answer, nil)
-				log.Printf("[qqbot] 回复已不合时宜，丢弃（生成期间 %d 条新消息）: %s",
-					len(fresh), truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 120))
-				return
-			}
+	if fresh := b.gate.MessagesSince(chatKey(ev, false), startedAt); len(fresh) > 0 {
+		if !b.stillFits(answer, fresh) {
+			b.state.note(RecentEvent{Time: time.Now(), Type: ev.MessageType, Group: ev.GroupID,
+				User: ev.UserID, Nick: name, Runes: len([]rune(answer)), Action: "recheck_dropped"})
+			b.trace.Write(TraceDropped, key, ev.UserID, "recheck_dropped", answer, nil)
+			log.Printf("[qqbot] 回复已不合时宜，丢弃（生成期间 %d 条新消息）: %s",
+				len(fresh), truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 120))
+			return
 		}
 	}
-	log.Printf("[qqbot] reply → %s: %s", key, truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 400))
-	if err := b.send(ev, answer); err != nil {
+	if err := b.sendFinalText(ev, answer); err != nil {
 		b.sendFailures.Add(1)
-		log.Printf("[qqbot] send failed key=%s: %v", key, err)
+		log.Printf("[qqbot] send unconfirmed key=%s message_id=%d: %v", key, ev.MessageID, err)
+		return // timeout / ambiguous receipt: do not learn or resend
 	}
+	b.appendHistory(key, historyText, answer)
+	if b.mem != nil {
+		b.mem.AddAffinity(ev.UserID, AffinityPerChat)
+	}
+	if err := b.recordAccepted(ev, historyText, answer); err != nil {
+		log.Printf("[qqbot] accepted turn not recorded message_id=%d: %v", ev.MessageID, err)
+	}
+	log.Printf("[qqbot] reply → %s: %s", key, truncateRunes(strings.ReplaceAll(answer, "\n", " / "), 400))
 }
 
 // runCommand 处理内置指令。
@@ -672,6 +704,7 @@ func needsTools(text string, atBot bool) bool {
 		"密码", "改枪码", "行情", "任务", "热榜", "表情", "配装", "战备", "市场",
 		// 技术活
 		"命令", "脚本", "接口", "报错", "文件", "目录", "端口", "日志",
+		"自检", "诊断", "异常", "修复", "兜底", "故障", "self_diagnose",
 	} {
 		if strings.Contains(t, kw) {
 			return true
@@ -726,9 +759,7 @@ func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTar
 	}
 
 	// ── 两条路共享的收尾 ──
-	if b.mem != nil {
-		b.mem.AddAffinity(uid, AffinityPerChat) // 聊成一轮 → 好感度 +1（封顶 100）
-	}
+	// Generation alone does not commit a conversation turn.
 	// 点评已下线（用户要求去掉）：不抽取、不入库、不写进记忆。
 	// 但模型受旧人设惯性仍可能吐出「〔点评：…〕」，这里**照旧剥离不外发**——
 	// 只留 stripVerdict 这一步，extractVerdict/SetVerdict 不再调用。
@@ -737,7 +768,6 @@ func (b *Bridge) chat(key string, ev *Event, userText, historyText string, atTar
 	}
 	// 历史存**原话**：模型看到的是加工后的 userText，但下一轮它要读的是"用户当时说了什么"。
 	// 存加工后的文本会让 @ 元信息在历史里反复出现，把对话越带越偏。
-	b.appendHistory(key, historyText, answer)
 	return answer, nil
 }
 
@@ -885,15 +915,8 @@ func (b *Bridge) chatFast(msgs []chatMsg) (string, error) {
 	if len(msg.ToolCalls) > 0 {
 		return errFastWantsTools, nil
 	}
-	if answer == "" {
-		// 真到这步说明降档重问也空了。别发「……」——那是哑巴回复，
-		// 用户问「装好了吗」收到一串点会以为掉线。给一句带信息量的。
-		if strings.Contains(msg.Content, toolCallOpen) || strings.Contains(msg.Content, "DSML") {
-			answer = "刚想动手查，话没组织好。你再说一遍？"
-		} else {
-			answer = "本王走神了，再说一遍。"
-		}
-	}
+	// 没有可见正文也没有工具调用：让 reply 统一走 empty_after_cleanup，
+	// 不构造一条成功回复，不要求用户重发。
 	return answer, nil
 }
 
@@ -1173,6 +1196,15 @@ func (b *Bridge) doChatTimeout(msgs []chatMsg, tools *toolRegistry, timeout time
 		timeout = time.Duration(b.cfg().TimeoutSeconds) * time.Second
 	}
 
+	// 全部 HTTP 尝试和空正文补问共享同一个预算，禁止每次重置超时。
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	toolCount := 0
+	if tools != nil {
+		toolCount = len(tools.defs)
+	}
+	logChatRequestDiag(b.cfg().Model, eff, timeout, msgs, toolCount, "")
+
 	// chatOnce 发一次请求，withEffort=false 时不带 reasoning_effort（降档重问用）。
 	chatOnce := func(withEffort bool) (chatRespMsg, error) {
 		p := payload
@@ -1188,8 +1220,6 @@ func (b *Bridge) doChatTimeout(msgs []chatMsg, tools *toolRegistry, timeout time
 		if err != nil {
 			return zero, err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
 		if err != nil {
 			return zero, err
@@ -1198,18 +1228,31 @@ func (b *Bridge) doChatTimeout(msgs []chatMsg, tools *toolRegistry, timeout time
 		if b.cfg().GatewayKey != "" {
 			req.Header.Set("Authorization", "Bearer "+b.cfg().GatewayKey)
 		}
-		resp, err := b.client.Do(req)
+		requestStarted := time.Now()
+		resp, err := doGatewayRequest(b.client, req)
 		if err != nil {
-			return zero, err
+			log.Printf("[qqbot] gateway stage=transport model=%s elapsed_ms=%d timeout_ms=%d error_type=%T context=%v error=%v", b.cfg().Model, time.Since(requestStarted).Milliseconds(), timeout.Milliseconds(), err, ctx.Err(), err)
+			log.Printf("[diag] chat_transport effort_enabled=%t remaining_ms=%d err=%v", withEffort, time.Until(deadlineOr(ctx, requestStarted)).Milliseconds(), err)
+			return zero, fmt.Errorf("gateway transport: %w", err)
 		}
 		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+		log.Printf("[qqbot] gateway stage=response model=%s status=%d elapsed_ms=%d bytes=%d request_id=%s retry_after=%s", b.cfg().Model, resp.StatusCode, time.Since(requestStarted).Milliseconds(), len(body), safeDiagnosticToken(resp.Header.Get("X-Request-Id")), safeDiagnosticToken(resp.Header.Get("Retry-After")))
+		if readErr != nil {
+			log.Printf("[diag] chat_read_body_failed bytes=%d err=%v", len(body), readErr)
+			return zero, fmt.Errorf("gateway read_body: %w", readErr)
+		}
+		if len(body) > 1<<20 {
+			return zero, fmt.Errorf("gateway response_too_large")
+		}
 		if resp.StatusCode != http.StatusOK {
-			return zero, fmt.Errorf("gateway %d: %s", resp.StatusCode, truncateRunes(string(body), 200))
+			logChatBodyDiag(resp.StatusCode, body)
+			return zero, newGatewayHTTPError(resp.StatusCode, body)
 		}
 		var out struct {
 			Choices []struct {
-				Message chatRespMsg `json:"message"`
+				Message      chatRespMsg `json:"message"`
+				FinishReason string      `json:"finish_reason"`
 			} `json:"choices"`
 		}
 		if err := json.Unmarshal(body, &out); err != nil {
@@ -1218,10 +1261,21 @@ func (b *Bridge) doChatTimeout(msgs []chatMsg, tools *toolRegistry, timeout time
 		if len(out.Choices) == 0 {
 			return zero, fmt.Errorf("网关返回空 choices")
 		}
-		return out.Choices[0].Message, nil
+		choice := out.Choices[0]
+		log.Printf("[qqbot] gateway stage=decoded finish=%s content_runes=%d tool_calls=%d effort_enabled=%t", safeDiagnosticToken(choice.FinishReason), len([]rune(choice.Message.Content)), len(choice.Message.ToolCalls), withEffort)
+		return choice.Message, nil
 	}
 
 	msg, err := chatOnce(eff != "")
+	// 11135/image_invalid 明确要求新会话：仅纯文本请求允许换新会话恢复一次。
+	// 有图片时不得静默删图或重复无效图片；不重放工具执行。
+	if ge, ok := err.(*gatewayHTTPError); ok && ge.Status == 400 && ge.Code == "image_invalid" && imagesRecoverableWithoutRefetch(msgs) && ctx.Err() == nil {
+		if id, idErr := freshGatewayConversation(); idErr == nil {
+			payload["metadata"] = map[string]any{"conversation_id": id}
+			log.Printf("[qqbot] gateway stage=text_session_recovery reason=image_invalid")
+			msg, err = chatOnce(eff != "")
+		}
+	}
 	if err != nil {
 		return zero, err
 	}
@@ -1230,9 +1284,15 @@ func (b *Bridge) doChatTimeout(msgs []chatMsg, tools *toolRegistry, timeout time
 	// 工具调用(content 空但有 tool_calls)是正常的，绝不重问，否则探索循环翻倍。
 	if eff != "" && strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0 {
 		log.Printf("[qqbot] [chat] %s 档返回空正文，降档重问一次", eff)
-		if msg2, err2 := chatOnce(false); err2 == nil && strings.TrimSpace(msg2.Content) != "" {
+		msg2, err2 := chatOnce(false)
+		if err2 != nil {
+			log.Printf("[qqbot] gateway stage=empty_retry_failed error_type=%T", err2)
+			return zero, fmt.Errorf("gateway empty_retry: %w", err2)
+		}
+		if strings.TrimSpace(msg2.Content) != "" || len(msg2.ToolCalls) > 0 {
 			return msg2, nil
 		}
+		log.Printf("[qqbot] gateway stage=empty_retry_exhausted")
 	}
 	return msg, nil
 }
@@ -1377,6 +1437,11 @@ func (b *Bridge) send(ev *Event, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return nil // 剥完只剩空，别发空消息
 	}
+	return b.sendFinalText(ev, text)
+}
+
+// text is already the exact, non-empty text to put on the wire.
+func (b *Bridge) sendFinalText(ev *Event, text string) error {
 	var action string
 	payload := map[string]any{"message": []map[string]any{
 		{"type": "text", "data": map[string]string{"text": text}},
@@ -1414,12 +1479,11 @@ func (b *Bridge) send(ev *Event, text string) error {
 	}
 	// OneBot 约定：HTTP 200 但 retcode!=0 也算失败
 	var r struct {
-		RetCode int    `json:"retcode"`
+		RetCode *int   `json:"retcode"`
 		Status  string `json:"status"`
-		Msg     string `json:"message"`
 	}
-	if json.Unmarshal(body, &r) == nil && r.RetCode != 0 {
-		return fmt.Errorf("onebot retcode=%d msg=%s", r.RetCode, r.Msg)
+	if err := json.Unmarshal(body, &r); err != nil || r.RetCode == nil || r.Status != "ok" || *r.RetCode != 0 {
+		return fmt.Errorf("onebot send not acknowledged (status=%q)", r.Status)
 	}
 	return nil
 }
@@ -1880,7 +1944,15 @@ const layoutGuide = `【回复长度】
 
 【称呼】用群昵称或 QQ 昵称，别念 QQ 号。
 
+【别复读、别虚构引用】
+- 不许把对方的话原样发回去（看着像坏掉了）。
+- 引号里的话必须是本轮或历史里真实出现过的；想不起来就不引用、直接接话。
+  实测反例：对方说「真正的长上下文」，回「你这声『好吧』跟没说一样」——对方根本没说过「好吧」。
+
 【数据】密码/改枪码/行情必须调工具取真值；取不到就说取不到，别编。
+【数据来源】给了数字就必须一句话点明出处，用人话不用内部名：今日密码卡 / 改枪码库 /
+官网行情 / 热榜接口 / 官网公告。没有出处就不许给数字——「查不到」比编一个强。
+反例：甩一串热榜数字却不说是哪来的（判分会按无出处扣分）。
 【码必须完整】改枪码/分享码要**一位不差地原样输出**，禁止用「…」「等等」省略或缩写，
 码少一位就导入失败。多套码就分行列全。
 

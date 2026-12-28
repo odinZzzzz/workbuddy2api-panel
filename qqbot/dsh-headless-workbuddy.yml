@@ -1,0 +1,26 @@
+# 给 `dsh headless` 用的 provider 覆盖层（--patch 传入，不改 profile）
+# 原因：headless 默认回落到 deepseek-official，该 key 额度不足（Insufficient Balance）；
+# 桌面端走的是 workbuddy 网关（ct-game.com:7863），这里搬同一套。
+- id: llm-pi-ai
+  name: "@deepseek-ai/dsh-llm-pi-ai"
+  config:
+    providers:
+      workbuddy:
+        displayName: WorkBuddy2API (ct-game)
+        api: openai-completions
+        baseURL: http://ct-game.com:7863/v1
+        apiKeyEnv: WORKBUDDY_API_KEY
+        models:
+          - id: cn:deepseek-v4-flash
+            name: Deepseek-V4-Flash
+            contextWindow: 1000000
+            maxTokens: 50000
+          - id: cn:deepseek-v4-pro
+            name: Deepseek-V4-Pro
+            contextWindow: 1000000
+            maxTokens: 393216
+- id: agent-default-model
+  name: "@deepseek-ai/dsh-agent-default-model"
+  config:
+    provider: workbuddy
+    model: cn:deepseek-v4-flash

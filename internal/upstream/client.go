@@ -45,6 +45,9 @@ const (
 	ErrImageInvalid                   // 图片请求格式/数据无效 → 请求级错误：不罚号、不轮转，末端透传原文
 	ErrChannelInvalid                 // 渠道校验拦截（400 + 渠道校验业务码 + 渠道校验文案 / "conversation id missing"）→ 请求级错误：不罚号、不轮转，末端透传原文
 	ErrClient                         // 其他 4xx / 业务错误
+	ErrSessionRevoked                 // 401 + WWW-Authenticate / 正文明确「登录会话已撤销」→ 需重新登录（不依赖本地到期时间）
+	ErrModelOffline                   // 11166「model [x] is offline」→ 模型暂时离线（不是账号问题）
+	ErrModelUnsupported               // 11103「Backend [x] is not supported」→ 该模型后端不支持（模型级，不是账号问题）
 )
 
 func (k ErrKind) String() string {
@@ -79,6 +82,12 @@ func (k ErrKind) String() string {
 		return "account_fault"
 	case ErrClient:
 		return "client"
+	case ErrSessionRevoked:
+		return "session_revoked"
+	case ErrModelOffline:
+		return "model_offline"
+	case ErrModelUnsupported:
+		return "model_unsupported"
 	default:
 		return "none"
 	}
@@ -583,15 +592,29 @@ func Classify(status int, body string) ErrKind {
 	if IsModelNotAllowed(status, body) {
 		return ErrModelNotAllowed
 	}
+	// 11166「model [x] is offline」：模型暂时下线，与账号无关——不能归成账号故障
+	// 也不能让 handler 误报 no_healthy_account 去轮转整池账号。
+	if IsModelOffline(status, body) {
+		return ErrModelOffline
+	}
 	// 11102「该后端无此模型」：模型级但可能换后端/换域可解 → (账号,模型) 负缓存避让。
 	if IsModelBlocked(status, body) {
 		return ErrModelBlocked
+	}
+	// 11103「Backend [maas] is not supported」：该模型后端不支持（例如图片/视频模型被当 chat
+	// 模型调用）。同样是模型级不可用，不能落到通用 4xx 去给账号累计失败计数。
+	if IsModelUnsupported(status, body) {
+		return ErrModelUnsupported
 	}
 	// 402：真正的计费余额耗尽状态码，最严、最不可自愈，最先判。
 	if status == http.StatusPaymentRequired {
 		return ErrHardCredit
 	}
 	lower := strings.ToLower(body)
+	// 登录会话被上游撤销（正文形态）：优先于 12153，语义更明确——必须重新登录。
+	if IsSessionRevoked(body) {
+		return ErrSessionRevoked
+	}
 	// sessionDead / accountFault 先于 status==429：账号级终态等不来自愈，限流状态码
 	// 不得掩盖它们（429+14017 必须 accountFault，401+12153 混排 "rate limit" 必须
 	// sessionDead——此层 marker 是精确词，比限流层的大范围子串更具体，具体优先于宽泛）。
@@ -977,6 +1000,9 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	}
 	if resp.StatusCode >= 400 {
 		kind := Classify(resp.StatusCode, string(raw))
+		if HeaderSessionRevoked(resp.Header) {
+			kind = ErrSessionRevoked
+		}
 		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
 	}
 	var env apiEnvelope
@@ -985,6 +1011,9 @@ func (c *Client) doJSON(req *http.Request) (json.RawMessage, error) {
 	}
 	if env.Code != 0 {
 		kind := Classify(resp.StatusCode, env.Msg)
+		if HeaderSessionRevoked(resp.Header) {
+			kind = ErrSessionRevoked
+		}
 		if kind == ErrNone {
 			kind = ErrClient
 		}
@@ -1121,6 +1150,20 @@ func (c *Client) ChatStream(a *auth.Auth, body []byte, clientIP string, meta Cha
 // #119 后 global 出站固定 /v2，该兜底保留——上游对 /v2 是否需要 system 无实测
 // 反证，删了无回滚路径）。
 func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	return c.ChatStreamTimed(ctx, a, body, clientIP, meta, nil)
+}
+
+// ChatTiming 是单次出站的时间边界；请求体准备与 HTTP 往返分开，包括 Do 失败时。
+type ChatTiming struct {
+	Sent, Returned time.Time
+	OnSend         func() // 仅在本地准备完成、即将发起 HTTP 请求时触发
+}
+
+// ChatStreamTimed 与 ChatStreamContext 行为相同，计时不挂在共享 Client 上。
+func (c *Client) ChatStreamTimed(ctx context.Context, a *auth.Auth, body []byte, clientIP string, meta ChatMeta, timing *ChatTiming) (rc io.ReadCloser, status int, respBody []byte, err error) {
+	if timing != nil {
+		timing.Sent, timing.Returned = time.Time{}, time.Time{}
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1142,7 +1185,16 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
 		reqCtx, cancel := context.WithCancel(ctx)
 		req = req.WithContext(reqCtx)
+		if timing != nil {
+			if timing.OnSend != nil {
+				timing.OnSend()
+			}
+			timing.Sent = time.Now()
+		}
 		resp, err := c.chatHTTP().Do(req)
+		if timing != nil {
+			timing.Returned = time.Now()
+		}
 		if err != nil {
 			cancel()
 			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
@@ -1163,6 +1215,9 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
 			}
 			kind := Classify(resp.StatusCode, string(raw))
+			if HeaderSessionRevoked(resp.Header) {
+				kind = ErrSessionRevoked
+			}
 			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
 				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 200))
 			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
@@ -2448,4 +2503,74 @@ func IsModelNotAllowed(_ int, body string) bool {
 	// 没有文案时靠业务码兜底（11158 语义唯一，不像 11140 那样复用）。
 	return strings.Contains(body, `"code":`+modelNotAllowedCode) ||
 		strings.Contains(body, `"code": `+modelNotAllowedCode)
+}
+
+// modelOfflineCode 模型暂时离线的业务码。
+const modelOfflineCode = "11166"
+
+// IsModelOffline 判断上游回复是否表示「该模型暂时离线」（11166 / "model [x] is offline"）。
+// 离线是模型侧状态，与账号无关：换号无用，应按模型维度短暂停用并定期复核。
+func IsModelOffline(_ int, body string) bool {
+	if body == "" {
+		return false
+	}
+	if strings.Contains(body, `"code":`+modelOfflineCode) ||
+		strings.Contains(body, `"code": `+modelOfflineCode) ||
+		strings.Contains(body, `"code":"`+modelOfflineCode+`"`) {
+		return true
+	}
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "is offline") && strings.Contains(lower, "model")
+}
+
+// modelUnsupportedCode 模型后端不支持的业务码（如 Backend [maas] is not supported）。
+const modelUnsupportedCode = "11103"
+
+// IsModelUnsupported 判断上游是否明确拒绝该模型的后端/配置（11103）。
+// 这是模型级问题：换账号无用，也不该冷却账号或累计账号错误。
+func IsModelUnsupported(_ int, body string) bool {
+	if body == "" {
+		return false
+	}
+	if strings.Contains(body, `"code":`+modelUnsupportedCode) ||
+		strings.Contains(body, `"code": `+modelUnsupportedCode) ||
+		strings.Contains(body, `"code":"`+modelUnsupportedCode+`"`) {
+		return true
+	}
+	lower := strings.ToLower(body)
+	return (strings.Contains(lower, "backend [") && strings.Contains(lower, "is not supported")) ||
+		strings.Contains(lower, "model configuration error")
+}
+
+// IsSessionRevoked 判断响应正文是否明确说明登录会话已被撤销。
+func IsSessionRevoked(body string) bool {
+	if body == "" {
+		return false
+	}
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "session has been revoked") ||
+		strings.Contains(lower, "session was revoked") ||
+		strings.Contains(lower, "session expired, please login again")
+}
+
+// HeaderSessionRevoked 检查 WWW-Authenticate 响应头是否明确给出「会话已撤销」。
+//
+// APISIX 对已撤销会话返回 HTTP 401 + HTML 正文，真正的撤销原因只在响应头里：
+//   WWW-Authenticate: Bearer realm="copilot", error="invalid_token",
+//   error_description="Session has been revoked, please login again"
+// 只认这个明确措辞；普通 401（无此说明）仍按原分类处理，避免误杀。
+func HeaderSessionRevoked(h http.Header) bool {
+	if h == nil {
+		return false
+	}
+	for _, v := range h.Values("WWW-Authenticate") {
+		l := strings.ToLower(v)
+		if strings.Contains(l, "session has been revoked") {
+			return true
+		}
+		if strings.Contains(l, "invalid_token") && strings.Contains(l, "revoked") {
+			return true
+		}
+	}
+	return false
 }

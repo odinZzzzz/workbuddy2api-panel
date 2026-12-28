@@ -67,6 +67,8 @@ type Config struct {
 
 	// StickyCount 返回粘性会话绑定数；nil 时报告 0。
 	StickyCount func() int
+	// ModelVisible 和 /v1/models 共用屏蔽规则，不改变面板实时获取上游目录的行为。
+	ModelVisible func(realm, model string) bool
 
 	// DegradeStatus 提示词降级窗口快照（active, until）；nil 时 overview 报「未降级」。
 	// 只读：触发只发生在网关请求路径上，面板不提供手动开关。
@@ -193,6 +195,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/echarts.min.js", p.echartsScript)
 	p.mux.HandleFunc("GET /panel/app.css", p.styleSheet)
 	p.mux.HandleFunc("GET /panel/api/overview", p.withAuth(p.overview))
+	p.mux.HandleFunc("GET /panel/api/flight", p.withAuth(p.flight))
 	// 修复阶梯的运维出口：降级明细 / 一键恢复 / 段指纹记忆（人工灌库）。
 	p.mux.HandleFunc("GET /panel/api/degrade/scopes", p.withAuth(p.degradeScopesHandler))
 	p.mux.HandleFunc("POST /panel/api/degrade/clear", p.withAuth(p.degradeClearHandler))
@@ -500,6 +503,13 @@ func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
 func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]any, 0)
 	var fetchErrs []string
+	var fetched bool
+	add := func(realm string, mi upstream.ModelInfo, efforts []string, def string) {
+		fetched = true
+		if p.cfg.ModelVisible == nil || p.cfg.ModelVisible(realm, mi.ID) {
+			out = append(out, panelModelEntry(realm, mi, efforts, def, p.cfg.Upstream.HTTP))
+		}
+	}
 
 	// CN 域：有可用 CN 账号才查（此前无条件 Pool.Pick()+FetchModels——选中 global
 	// 账号时打 CN 端点必然失败，混合池表现为偶发 502，纯 global 池必炸）。
@@ -510,7 +520,7 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 				fetchErrs = append(fetchErrs, "cn: "+err.Error())
 			} else {
 				for _, mi := range infos {
-					out = append(out, panelModelEntry("cn", mi, mi.Efforts, mi.DefaultEffort, p.cfg.Upstream.HTTP))
+					add("cn", mi, mi.Efforts, mi.DefaultEffort)
 				}
 			}
 		}
@@ -527,14 +537,15 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 				} else {
 					efforts, defaults := p.cfg.Upstream.GlobalEffortSnapshot()
 					for _, mi := range infos {
-						out = append(out, panelModelEntry("global", mi, efforts[mi.ID], defaults[mi.ID], p.cfg.Upstream.HTTP))
+						add("global", mi, efforts[mi.ID], defaults[mi.ID])
 					}
 				}
 			}
 		}
 	}
 
-	if len(out) == 0 {
+	// 上游取到了目录但全部被过滤时应返回空列表，而不是误报账号池故障。
+	if !fetched {
 		if len(fetchErrs) > 0 {
 			writeErr(w, http.StatusBadGateway, "fetch models: "+strings.Join(fetchErrs, "; "))
 			return

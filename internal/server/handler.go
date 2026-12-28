@@ -57,6 +57,8 @@ type Config struct {
 	// ModelDenyPath 模型黑名单落盘路径（空 = 纯内存，重启即清）。
 	// 由 main 按 state_file 同目录的 model_deny.json 传入。
 	ModelDenyPath string
+	// BlockedModels 按域持久屏蔽的模型，优先于临时冷却。
+	BlockedModels ModelBlocklist
 
 	// PromptMode "custom"（网关用自有提示词替换 system）/ "passthrough"（透传）。
 	PromptMode string
@@ -103,6 +105,9 @@ type Config struct {
 	// Repair 11-128 保真修复阶梯配置（缺省值见 defaultRepair*；零值 = 关闭阶梯，
 	// 退回"一次 400 直接降级"的老行为）。
 	Repair repairConfig
+
+	// Build 构建信息（/version 输出；零值时只报 "dev" + Go 构建元数据）。
+	Build BuildInfo
 }
 
 // loadLive 返回当前运行期快照；Live 为 nil 时用静态字段合成。
@@ -161,6 +166,8 @@ type Handler struct {
 	// modelDeny 模型级黑名单（model_deny.go）：上游 11158「模型对当前账号类型不可用」
 	// 时拉黑该模型，既不再列进 /v1/models，也直接 400 拒绝——不罚号、不换号。
 	modelDeny *modelDenyList
+	// modelOffline 模型「暂时离线」（11166）避让表：按域隔离、短 TTL，到期自动复核。
+	modelOffline *modelDenyList
 }
 
 // NewHandler 构建 handler。
@@ -177,7 +184,12 @@ func NewHandler(cfg Config) *Handler {
 	if cfg.PromptMode == "" {
 		cfg.PromptMode = "custom" // 缺省 custom：网关自有提示词
 	}
-	h := &Handler{cfg: cfg, mux: http.NewServeMux(), modelDeny: newModelDenyList(modelDenyTTL, cfg.ModelDenyPath)}
+	h := &Handler{
+		cfg:          cfg,
+		mux:          http.NewServeMux(),
+		modelDeny:    newModelDenyList(modelDenyTTL, cfg.ModelDenyPath),
+		modelOffline: newModelDenyList(modelOfflineTTL, ""),
+	}
 	// 降级粒度：按 (realm, seg) 桶 + 短 TTL（缺省 30m），并允许 realm 级兜底。
 	ttl := cfg.Repair.DegradeTTL
 	if ttl == 0 {
@@ -205,6 +217,7 @@ func NewHandler(cfg Config) *Handler {
 	// 调用方一眼看出该换哪个端点，而不是反复重试。
 	h.mux.HandleFunc("/v1/", h.withAuth(h.notImplemented))
 	h.mux.HandleFunc("GET /healthz", h.healthz)
+	h.mux.HandleFunc("GET /version", h.version)
 	if cfg.Panel != nil {
 		h.mux.Handle("/panel/", cfg.Panel) // /panel → /panel/ 由 ServeMux 自动重定向
 	}
@@ -212,8 +225,10 @@ func NewHandler(cfg Config) *Handler {
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if h.cfg.RequestLog != nil && r.Method == http.MethodPost && r.URL.Path == "/v1/chat/completions" {
-		trace := &requestTrace{id: reqlog.NewRequestID(), start: time.Now()}
+	path := r.URL.Path
+	inference := path == "/v1/chat/completions" || path == "/v1/responses" || path == "/v1/messages"
+	if h.cfg.RequestLog != nil && r.Method == http.MethodPost && inference {
+		trace := &requestTrace{id: reqlog.NewRequestID(), start: time.Now(), path: path}
 		if h.loadLive().RecordClientInfo {
 			trace.captureClientInfo(r)
 		}
@@ -266,6 +281,7 @@ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok, status, code, msg := h.authorize(r)
 		if status != 0 {
+			traceError(r, code)
 			writeOpenAIError(w, status, code, msg)
 			return
 		}
@@ -277,6 +293,7 @@ func (h *Handler) withAuth(next http.HandlerFunc) http.HandlerFunc {
 				if lerr != nil {
 					w.Header().Set("Retry-After", "60")
 					code, msg := rateLimitReason(lerr)
+					traceError(r, code)
 					writeOpenAIError(w, http.StatusTooManyRequests, code, msg)
 					return
 				}
@@ -336,6 +353,7 @@ func (h *Handler) withAuthAPIKey(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		tok, status, code, msg := h.authorize(r)
 		if status != 0 {
+			traceError(r, code)
 			// 用「类别 + code」的信封：客户端按 error.type 决定重登/退避。
 			writeAnthropicErrorCoded(w, status, code, msg)
 			return
@@ -346,6 +364,7 @@ func (h *Handler) withAuthAPIKey(next http.HandlerFunc) http.HandlerFunc {
 				if lerr != nil {
 					w.Header().Set("Retry-After", "60")
 					lcode, lmsg := rateLimitReason(lerr)
+					traceError(r, lcode)
 					writeAnthropicErrorCoded(w, http.StatusTooManyRequests, lcode, lmsg)
 					return
 				}
@@ -575,9 +594,11 @@ const (
 // models 返回模型列表：纯动态（缓存 10min），失败/无号返回空列表（无静态兜底——
 // 拉不出目录即意味着上游不可用，假名单只会让客户端选到 11102 的模型）。
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
+	// 同步目录取当前令牌实际可见的子集，不改变共享的上游缓存。
+	w.Header().Set("Cache-Control", "private, no-store")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
-		"data":   h.modelList(),
+		"data":   h.modelList(tokenFrom(r)),
 	})
 }
 
@@ -655,12 +676,13 @@ func applyModelInfoFields(entry map[string]any, mi upstream.ModelInfo) map[strin
 // modelList 模型列表：CN 模型输出统一加 "cn:" 前缀（gateway 路由协议，与 resolveModel
 // 对称）；global.enabled=true 时追加 global: 前缀的国际版名单。
 // 纯动态：动态拉取失败/无号 → 该域空列表，无静态兜底。
-func (h *Handler) modelList() []map[string]any {
+func (h *Handler) modelList(tok *tokenstore.Token) []map[string]any {
+	visible := func(realm, bare string) bool {
+		return (tok == nil || tok.AllowsModel(realm+":"+bare)) && h.ModelVisible(realm, bare)
+	}
 	out := make([]map[string]any, 0)
 	for _, mi := range h.fetchDynamicModels() {
-		// 上游明确说"当前账号类型不支持"的模型不再列出：客户端据此选型，
-		// 列了只会让用户选到一个必然失败的模型。
-		if h.modelDeny != nil && h.modelDeny.Denied(mi.ID) {
+		if !visible("cn", mi.ID) {
 			continue
 		}
 		entry := map[string]any{
@@ -706,8 +728,7 @@ func (h *Handler) modelList() []map[string]any {
 		}
 		globalEfforts, globalDefaults := h.cfg.Upstream.GlobalEffortSnapshot()
 		for _, id := range globalIDs {
-			// 与 CN 分支同口径：上游说"账号类型不支持"的模型，列出来只会误导选型。
-			if h.modelDeny != nil && h.modelDeny.Denied(id) {
+			if !visible("global", id) {
 				continue
 			}
 			entry := map[string]any{
@@ -813,59 +834,8 @@ func cachedModelsSnapshot() []upstream.ModelInfo {
 	return dynamicModelsCache.ids
 }
 
-// stickyTakeWithWait 取会话粘性绑定的号；账号只是"在途占满"时原地退避重试，
-// 而不是立刻放弃让调用方改绑。
-//
-// 参数与返回约定：
-//   - 取到号且**已占住在途名额** → (acct, pool.StickyOK, true)，调用方不要再 Acquire
-//   - 号真的不可用（冷却/熔断/禁用/模型限额/积分保底/已移除）→ (nil, 对应 reason, false)，应立即解绑
-//   - 等到超时仍是满载 → (nil, pool.StickyBusy, false)，本次回落普通轮换但**保留绑定**
-//
-// 为什么值得等：会话粘性的全部收益来自"上游 prompt cache 前缀不变"。一次改绑会让
-// 该会话几十万 token 的前缀作废并全量重算，代价远高于这一个请求多等几十毫秒。
-// 上限 stickyWaitBudget 内没等到就放弃本次（不阻塞用户），但绑定留着下次继续用。
-// ctx 取消（客户端断连）立即返回，不做无意义等待。
-//
-// 为什么 Pick 与 Acquire 必须在这里原子完成：两者原本是调用方分开做的两步，
-// 中间存在窗口——Pick 判定"未满"拿到号，下一瞬间名额被同号的其他并发请求抢走，
-// Acquire 失败后调用方按"被抢"解绑，于是并发下同一个会话被反复改绑。
-// 把 Acquire 收进重试循环后，抢不到名额等价于"在途占满"，退避再试同一个号，
-// 绑定不再因为一次抢名额失败而丢失。
-// 粘性取号的退避参数。抽成包级变量而非函数内常量，唯一目的是让测试能把
-// stickyWaitBudget 调小（否则每个「等到满载放弃」的用例都要真等 5 秒）。
-// 生产路径只读不写，值在进程生命周期内固定。
-var (
-	stickyStep       = 40 * time.Millisecond
-	stickyWaitBudget = 5 * time.Second
-)
-
-func (h *Handler) stickyTakeWithWait(ctx context.Context, uid, model string) (*auth.Auth, string, bool) {
-	deadline := time.Now().Add(stickyWaitBudget)
-	for {
-		acct, reason := h.cfg.Pool.PickByUIDForModelReason(uid, model)
-		if acct == nil {
-			// 真正的不可用：直接交回 reason 让调用方解绑，不必等。
-			if reason != pool.StickyBusy {
-				return nil, reason, false
-			}
-		} else if h.cfg.Pool.Acquire(acct.UID) {
-			return acct, pool.StickyOK, true
-		} else {
-			// 名额在 Pick 与 Acquire 之间被抢：等价于满载，退避重试同一个号。
-			reason = pool.StickyBusy
-		}
-		if !time.Now().Before(deadline) {
-			return nil, reason, false
-		}
-		select {
-		case <-ctx.Done():
-			return nil, reason, false
-		case <-time.After(stickyStep):
-		}
-	}
-}
-
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
 	// 客户端 IP 提取（按请求传递到 ChatStream，不透传时 upstream 侧忽略）；
 	// 消除早年共享字段方案的并发交叉污染（issue：ClientIP 竞态）。
 	clientIP := upstream.ExtractClientIP(r)
@@ -891,14 +861,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = json.Unmarshal(body, &peek)
 
-	// 模型级黑名单：该模型对当前账号类型整体不可用（上游 11158）。直接 400 说明原因，
-	// 不选号、不打上游——否则会把每个号都试一遍、跑空池子后报 503 no_healthy_account，
-	// 让客户端以为是"服务挂了"（issue：gemini-3.5-flash 在 personal_free_user 上）。
-	if peek.Model != "" && h.modelDeny != nil && h.modelDeny.Denied(peek.Model) {
-		writeOpenAIError(w, http.StatusBadRequest, "model_not_allowed",
-			"模型 "+peek.Model+" 对当前账号类型不可用（上游拒绝：model is not allowed for user type / "+
-				"only available for authorized users）。它已从 /v1/models 移除；"+
-				"如需使用请换模型，或升级账号类型后等待黑名单过期（1 小时）。")
+	// 先处理明确屏蔽与临时避让，再选账号；旧客户端即使还缓存着模型 ID 也不会打上游。
+	realmPlan, bareModel, excluded := h.modelPlan(peek.Model)
+	if len(realmPlan) == 0 {
+		traceError(r, excluded)
+		switch excluded {
+		case "model_offline":
+			w.Header().Set("Retry-After", "30")
+			writeOpenAIErrorHint(w, http.StatusServiceUnavailable, excluded,
+				"model "+bareModel+" is temporarily offline at upstream; retry later or choose another model",
+				"upstream reports this model is temporarily offline (11166); the model is skipped for a short while")
+		case "model_not_allowed":
+			writeOpenAIError(w, http.StatusBadRequest, excluded,
+				"模型 "+peek.Model+" 对当前账号类型不可用（上游拒绝：model is not allowed for user type / "+
+					"only available for authorized users）。它已从 /v1/models 移除；"+
+					"如需使用请换模型，或升级账号类型后等待黑名单过期（1 小时）。")
+		default:
+			writeOpenAIError(w, http.StatusBadRequest, "model_unavailable",
+				"模型 "+peek.Model+" 已被网关屏蔽，请从 /v1/models 选择其他模型。")
+		}
 		return
 	}
 
@@ -914,32 +895,45 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 裸名 → ("cn", 原串)，CN 现状零回归。
 	// 候选域序列（跨域路由）：cn:/global: 单域；auto: 按 pool.realm_priority 依次尝试
 	// （默认 global→cn）；裸名维持历史的 cn 单域语义（零回归）。
-	realmPlan, bareModel := resolveModelPlan(peek.Model, h.cfg.RealmPriority)
-	realmIdx := 0
 	realm := realmPlan[0]
 	// 令牌模型白名单：命中令牌且名单非空时，只放行名单内模型。
 	// 放在选号之前——不白跑一次上游请求才被拒（那会白扣账号配额）。
 	if tok := tokenFrom(r); tok != nil && !tok.AllowsModel(peek.Model) {
+		traceError(r, "model_not_allowed")
 		// 此时 st（请求统计）还没创建，直接回错即可：外层 responseObserver 会
 		// 按实际状态码记进请求归档，不需要在这里动 st。
 		writeOpenAIError(w, http.StatusForbidden, "model_not_allowed",
 			"model "+peek.Model+" is not allowed for this API key")
 		return
 	}
-	modelRate := ""
-	if h.cfg.Upstream != nil {
-		modelRate = h.cfg.Upstream.ModelRate(realm, bareModel)
-	}
+	var modelRate string
 
 	// 请求级统计：出口即打一行表格日志（任何路径都会走到）。
-	st := newChatStat(time.Now(), body, peek.Stream)
+	// 已有 peek.Model，避免大上下文为日志再解析一次请求体。
+	st := newChatStat(start, peek.Model, peek.Stream)
 	if tr := requestTraceFrom(r); tr != nil {
 		tr.stat = st
+		st.requestID, st.start = tr.id, tr.start
 		// 来源在 ServeHTTP 入口采集（此时才知道开关与请求头），此处转交给统计对象，
 		// 让 stdout 流水行与归档事件共用同一份来源值，两处不会漂移。
 		st.clientIP, st.userAgent = tr.clientIP, tr.userAgent
 	}
 	defer st.done()
+	modelLabel := realm + ":" + bareModel
+	if isAutoModel(peek.Model) {
+		modelLabel = peek.Model
+	}
+	lease := h.cfg.RequestLog.StartModel(modelLabel, tokenFrom(r) == nil && h.loadLive().APIKey != "")
+	defer lease.Release()
+	canceled := func() bool {
+		if r.Context().Err() == nil {
+			return false
+		}
+		traceError(r, "client_canceled")
+		st.status, st.outcome = 499, reqlog.OutcomeInterrupted
+		w.WriteHeader(st.status)
+		return true
+	}
 
 	tried := map[string]bool{}
 	var lastErr error
@@ -955,7 +949,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.Session != nil && sessKey != "" {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
-		if uid, ok := h.cfg.Session.ResolveForModel(sessKey, peek.Model); ok {
+		stickyModel := peek.Model
+		if isAutoModel(peek.Model) {
+			stickyModel = realm + ":" + bareModel
+		}
+		if uid, ok := h.cfg.Session.ResolveForModel(sessKey, stickyModel); ok {
 			stickyUID = uid
 		}
 	}
@@ -995,23 +993,31 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			stickyUID = ""
 		}
 	}
-	// bindOnSuccess 成功路径收敛会话绑定（"粘性跟随最终成功号"）。
+	// bindOnSuccess 成功路径收敛会话绑定。
 	//
-	// 判据用 tried 精确区分两种"本次没落在粘性号上"：
-	//   ① **粘性号被真正试过并失败**（tried[stickyUID] 为真）→ 它是真不行，绑定收敛到成功号；
-	//   ② **粘性号只是满载没轮到试**（tried 不含它，本次临时借了别的号）→ **不改绑**。
-	//
-	// ② 必须保留原绑定：否则会话绑 A，A 一时满载 → 借 B 成功 → 绑定改到 B → 下次 A 空了
-	// 也不回去。A 上已建好的 prompt cache 前缀白费、B 上又要重建，来回抖两次两边全碎，
-	// 比"多等一次"贵得多。绑定稳定优先于"这次用了谁"。
+	// 判据：**只有原绑定已被清除（账号永久失效 / 会话本来就没有绑定）才写入成功号**。
+	// 原绑定仍在时，即使本单因临时故障（5xx / 429 / 超时 / 熔断 / 并发满载）借了别的号，
+	// 也**不改绑**——临时故障会自愈，而改绑会作废该会话在上游的 prompt cache 前缀。
+	// 永久失效（会话撤销 / 封禁 / 移除）由 dropStickyIfDisabled / unbindSticky 清掉 stickyUID，
+	// 届时这里会把绑定落到实际成功的账号上。
 	bindOnSuccess := func(a *auth.Auth) {
 		if sessKey == "" || h.cfg.Session == nil || a == nil {
 			return
 		}
-		if stickyUID != "" && a.UID != stickyUID && !tried[stickyUID] {
-			return // 粘性号只是忙，没真失败：本次借号，不改绑
+		if stickyUID != "" && a.UID != stickyUID {
+			return // 原绑定仍在：本单借号，不改绑
 		}
 		h.cfg.Session.Bind(sessKey, a.UID)
+	}
+	// dropStickyIfDisabled 本单失败后被永久禁用（会话撤销 / 封禁 / 刷新失效）的
+	// 恰好是粘性账号时立即解绑，让会话收敛到实际可用账号；临时故障不动绑定。
+	dropStickyIfDisabled := func(uid string) {
+		if stickyUID == "" || stickyUID != uid {
+			return
+		}
+		if st, ok := h.cfg.Pool.Status(uid); ok && st.Disabled {
+			unbindSticky()
+		}
 	}
 	// fail 在轮转失败分支统一释放租约。**刻意不解绑会话粘性**。
 	//
@@ -1032,9 +1038,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		_ = uid
 		releaseHeld()
 	}
-	// ttfb 首 token 等待（仅流式有观测；非流式传 0 = 无观测，速率不扣减）。
-	// 显式入参而不是读 st.ttfb：后者在流式分支里是**调用之后**才赋值的，
-	// 靠顺序传递会让将来重排代码时静默把速率算回旧的错口径。
+	// 速率只扣本跳的首帧等待，不能把整单此前的排队、退避和重试也扣掉。
 	recordAttempt := func(uid string, delta pool.TokenUsageDelta, credit float64, hasCredit bool, started time.Time, ttfb time.Duration) {
 		st.attempts++
 		if delta.HasPromptTokens {
@@ -1200,9 +1204,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		maxIter = h.cfg.MaxRotate
 	}
 	for i := 0; i < maxIter; i++ {
+		if canceled() {
+			return
+		}
 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
 		var acct *auth.Auth
-		acquired := false // 粘性路径已在 stickyTakeWithWait 内原子占名额
 		if stickyUID != "" && !tried[stickyUID] {
 			// 在途占满时**原地退避重取同一个号**，而不是改绑。
 			// 改绑的代价是该会话在上游的 prompt cache 前缀全部作废（几十万 token 重算）；
@@ -1213,36 +1219,41 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 每一轮轮转都会把它重新选回来，MaxRotate 耗尽后直接 503，明明池里还有好号。
 			// 这是"粘性优先"与"失败要能换号"的分界：粘性管跨请求的稳定，tried 管本次内的推进。
 			var reason string
-			acct, reason, acquired = h.stickyTakeWithWait(r.Context(), stickyUID, bareModel)
+			acct, reason = st.slots.sticky(r.Context(), h.cfg.Pool, stickyUID, bareModel)
 			if acct == nil {
-				if reason != pool.StickyBusy {
-					// 真正的不可用（冷却/熔断/禁用/模型限额/积分保底/号已移除）→ 解绑。
-					// StickyBusy（含"Pick 后名额被抢"）**保留绑定**：下一个请求继续试同一个号。
+				// 只有「这个号对这个会话永久失去意义」才解绑：被移除 / 禁用 / 暂停选号。
+				// 这三者都不随时间自愈，留着绑定只会每次请求白试一次。
+				//
+				// 冷却（账号级 until / 熔断 / 6004 模型限额）、积分保底、在途满**一律保留绑定**：
+				// 它们都有到期时刻，到点自动恢复。目标是「一个会话钉死一个号」——为了一段
+				// 可自愈的时间去改绑，换来的是上游 prompt cache 前缀整体作废。这一单临时借
+				// 别的号完成，下一个请求还回原号。
+				switch reason {
+				case pool.StickyMiss, pool.StickyDisabled:
 					unbindSticky()
 				}
 			} else if realm != "" && acct.Realm() != realm {
 				// realm 不符是配置层矛盾（会话绑了跨域号），这类必须改绑。
-				if acquired {
-					h.cfg.Pool.Release(acct.UID)
-					acquired = false
-				}
+				h.cfg.Pool.Release(acct.UID)
 				unbindSticky()
 				acct = nil
 			}
 		}
+		var busy bool
 		if acct == nil {
-			// 模型感知 + realm 感知选号：模型非空时启用 6004 模型级冷却豁免
-			// （healthyForModel），realm 谓词过滤跨域账号。
-			acct = h.cfg.Pool.PickExcludingForRealm(tried, bareModel, realm)
+			acct, realm, busy = st.slots.take(r.Context(), h.cfg.Pool, tried, bareModel, realmPlan)
 		}
 		if acct == nil {
-			// 跨域回退（auto:）：当前域没有可用号（整域冷却/熔断/无额度/在途占满）时，
-			// 换下一个候选域继续，而不是直接 503——global 全挂而 cn 有号时，
-			// auto 请求应当落到 cn。tried 保留不清空：已试过的账号不该再被选中。
-			if realmIdx+1 < len(realmPlan) {
-				realmIdx++
-				realm = realmPlan[realmIdx]
-				continue
+			if canceled() {
+				return
+			}
+			if busy && lastErr == nil {
+				// 真满载与模型冷却、上游 429、限额不足分开，避免建议用户重登或扩容。
+				st.status, st.outcome = http.StatusTooManyRequests, reqlog.OutcomeHTTPError
+				traceError(r, "pool_busy")
+				w.Header().Set("Retry-After", "1")
+				writeOpenAIError(w, st.status, "pool_busy", "all eligible accounts are at their concurrency limit; retry shortly")
+				return
 			}
 			st.status = http.StatusServiceUnavailable
 			// 记下"是不是模型级阻塞"。选号返回 nil 有两种完全不同的成因：
@@ -1250,35 +1261,41 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			//   (b) 号都在，但每个号都对这个模型处于模型级冷却（11102/6004）。
 			// 两者此前都报 no_healthy_account，导致「模型不可用」被读成「号全挂了」。
 			// 在这里取一次快照，供下方错误构造区分（issue #102 附带发现 1）。
-			modelBlock = h.cfg.Pool.ModelBlocked(bareModel)
+			// 先按本次落点的 realm 判断（CN/global 同名模型互相独立）；本域查不到
+			// 再退回全池口径保持旧行为。
+			modelBlock = h.cfg.Pool.ModelBlockedRealm(realm, bareModel)
+			if !modelBlock.Blocked {
+				modelBlock = h.cfg.Pool.ModelBlocked(bareModel)
+			}
 			break
+		}
+		// 所有返回账号的路径都已占位；先登记租约，取消/异常出口同样只释放一次。
+		heldUID = acct.UID
+		if canceled() {
+			return
 		}
 		st.uid = acct.UID
 		// 同步昵称：请求流水行只写 uid8 时无法直观看是哪一号，昵称随本次选号带入日志行。
 		st.nick = acct.Nickname
 		tried[acct.UID] = true
 
-		// 占用在途名额：粘性路径已在 stickyTakeWithWait 内 CAS 成功，此处只处理普通轮换。
-		// **普通轮换抢名额失败也不解绑粘性号**：名额被抢是瞬时拥塞，不是账号不可用；
-		// 解绑会把一次拥塞升级成该会话换号（prompt cache 全废）。真不可用由
-		// ResolveForModel 的 validationSet 与 PickByUIDForModelReason 的 reason 判定。
-		if !acquired && !h.cfg.Pool.Acquire(acct.UID) {
-			if !rotateBackoff(i, r.Context()) {
-				// 客户端已断连：换号重试无意义，终止轮转走末端错误透传。
-				break
-			}
-			continue // 最后一个名额被并发抢走 → 换号
+		if h.cfg.Upstream != nil {
+			modelRate = h.cfg.Upstream.ModelRate(realm, bareModel)
 		}
-		heldUID = acct.UID
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
 			if err := h.cfg.Upstream.RefreshToken(acct); err != nil {
 				lastErr = err
 				var ue *upstream.Error
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+				switch {
+				case errors.As(err, &ue) && ue.Kind == upstream.ErrSessionRevoked:
+					h.cfg.Pool.Disable(acct.UID, "refresh session revoked: re-login required")
+					dropStickyIfDisabled(acct.UID)
+				case errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead:
 					h.cfg.Pool.Disable(acct.UID, "refresh session dead")
-				} else {
+					dropStickyIfDisabled(acct.UID)
+				default:
 					h.cfg.Pool.NoteError(acct.UID)
 				}
 				fail(acct.UID)
@@ -1295,7 +1312,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
 		attemptStarted := time.Now()
-		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
+		hop := upstream.ChatTiming{OnSend: lease.Waiting}
+		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamTimed(r.Context(), acct, body, clientIP, chatMeta, &hop)
+		if terr != nil || status >= 400 {
+			st.observeHop(hop, time.Time{}, time.Now())
+			lease.EndAttempt()
+		}
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析）。传输层错误（非 *Error）走抖动换号分支；防御分支
 		// （terr 为 nil 但 status>=400，如 ErrNone 兜底）回落本地 Classify，双保险。
@@ -1304,6 +1326,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			status = uerr.Status
 		}
 		if uerr == nil && terr != nil {
+			if r.Context().Err() != nil {
+				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+				canceled()
+				return
+			}
 			// 上游超时 / 停滞：**不换号、不罚号**。
 			//
 			// 超时不是账号的问题：同一份请求换到别的号，撞上的是同一个慢上游，
@@ -1314,7 +1341,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 判定三态：net.Error.Timeout()（ResponseHeaderTimeout / Client.Timeout）、
 			// 显式 deadline（DeadlineExceeded / os.ErrDeadlineExceeded）、以及
 			// **客户端仍在但 ctx 被取消**——那只能是我们自己的空闲看门狗掐的流，
-			// 也就是上游停滞。客户端主动断连时 r.Context() 已取消，走下面的抖动分支。
+			// 也就是上游停滞。客户端主动取消已在上方独立处理，不罚账号。
 			if isUpstreamTimeout(terr, r.Context().Err() != nil) {
 				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
 				st.status = http.StatusServiceUnavailable
@@ -1409,6 +1436,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if kind == upstream.ErrContentBlocked {
+				traceError(r, "content_blocked")
 				// 内容命中网关内容防火墙：立即回客户端，**不轮转**——换任何账号都会撞同一
 				// 审核，轮转纯属浪费时间。不罚账号（ErrContentBlocked 分支无冷却/熔断/NoteError）。
 				// error-passthrough：message 装上游 body 原文（code/msg/requestId 原样），
@@ -1433,6 +1461,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// message 装上游 body 原文（含真实 token 数与上限值——上游原文是最有价值
 			// 的错误信息，客户端必须看到，禁止固定词覆盖）。
 			if kind == upstream.ErrPromptTooLong {
+				traceError(r, "prompt_too_long")
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
 				writeOpenAIErrorHint(w, http.StatusBadRequest, "prompt_too_long", promptTooLongMessage(string(respBody)),
@@ -1444,6 +1473,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 图片格式/数据无效：立即透传上游原文回客户端，不罚号不轮转。
 			// 同一 body 换账号仍是同样的解析结果，轮转只会放大无效请求。
 			if kind == upstream.ErrImageInvalid {
+				traceError(r, "image_invalid")
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
 				msg := string(respBody)
@@ -1479,6 +1509,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						msg = "chat request was rejected by upstream channel validation"
 					}
 				}
+				traceError(r, code)
 				writeOpenAIErrorHint(w, http.StatusBadRequest, code, msg,
 					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
 				st.status = http.StatusBadRequest
@@ -1491,6 +1522,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// applyErrorPolicy 会把它拉进 modelDeny 黑名单，后续请求在入口就 400，
 			// /v1/models 也不再列出。
 			if kind == upstream.ErrModelNotAllowed {
+				traceError(r, "model_not_allowed")
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)
 				msg := string(respBody)
@@ -1506,8 +1538,26 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			// lastErr 携带完整 body（uerr.Msg 在 upstream 侧截断 200 字符，透传语义
 			// 要求原文全量）+ Kind/RetryAfter（末端映射与冷却时长共用）。
+			if kind == upstream.ErrModelOffline {
+				traceError(r, "model_offline")
+				// 11166 模型暂时离线：与账号无关，立即终止轮转（换号无用），按模型维度
+				// 短暂避让并透传上游原文。
+				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+				fail(acct.UID)
+				msg := string(respBody)
+				if strings.TrimSpace(msg) == "" {
+					msg = "model " + bareModel + " is temporarily offline at upstream"
+				}
+				w.Header().Set("Retry-After", "30")
+				writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "model_offline", msg,
+					h.hintOf(kind, string(respBody), bareModel, reqHasImage, uerr))
+				st.status = http.StatusServiceUnavailable
+				st.outcome = reqlog.OutcomeHTTPError
+				return
+			}
 			lastErr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody), RetryAfter: uerr.RetryAfter}
 			h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
+			dropStickyIfDisabled(acct.UID)
 			fail(acct.UID)
 			// WAF IP 级 fail-fast（优先于 rotateBackoff 退避——IP 级拦截时退避无意义）：
 			// 该次 WAF 403 喂入 IP 级状态机，若激活（短窗多号命中，IP 被拦而非账号）
@@ -1527,13 +1577,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 记成健康、粘性把会话钉死在它身上，后续每一轮都打同一个限流号。
 		// 本次请求是被修复阶梯救回来的（L2/L3/L4）→ 记住「这一段在这级有效」，
 		// 同一段的后续请求直接从该级起步，不必再先撞一次 400。
+		defer rc.Close() // 只有成功取得响应体后才走到这里；失败/轮转不堆积 defer。
 		if rs.Level() != repairNone {
 			h.repair.Remember(rs, realm, rs.Level())
 		}
 		if peek.Stream {
-			// 流式：透传结束后立即关闭上游 body，避免 defer 在轮转场景下堆积 fd。
 			st.status = http.StatusOK
-			stats := newChatStatsReaderSince(rc, st.start)
+			stats := newChatStatsReaderSince(rc, attemptStarted)
+			stats.lease = lease
 			// gateway_hint（SSE）：成功状态 200 已开流，中途 error 帧透传时附加
 			// hint 字段（hintFn 惰性求值——正常流零开销，只有真撞到 error 帧才
 			// 组装请求上下文做判定）。
@@ -1544,10 +1595,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 第二个参数为 true = 名单为空时启用弱判定——tools 声明在链路上丢失是
 			// 实测最常见的泄漏成因，只做严格判定等于对主场景不设防。
 			repair := upstream.NewMarkupRepair(declaredTools, true)
-			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
+			streamOut := &responseObserver{ResponseWriter: w}
+			sErr := upstream.StreamHint(streamOut, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithErrorFrameObserver(func(payload string) { errFrame = payload }),
 				upstream.WithMarkupRepair(repair))
+			var first time.Time
+			if stats.seen {
+				first = attemptStarted.Add(stats.TTFB())
+			}
+			st.observeHop(hop, first, time.Now())
+			lease.EndAttempt()
 			switch {
 			case upstream.IsEmptyStreamError(sErr):
 				// 上游 200 但空流（0 有效帧）：StreamHint 已写 error 帧 + [DONE]
@@ -1558,6 +1616,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 502 观测没有意义）。
 				st.status = http.StatusBadGateway
 				st.outcome = reqlog.OutcomeStreamError
+				traceError(r, "upstream_parse")
 				log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (200+0 frames)", logfmt.Label(acct.UID, acct.Nickname), bareModel)
 			case errFrame != "":
 				// 上游以 error 帧报错（6004 限流 / 内容拦截 / 审核）：按帧内容分类并
@@ -1565,12 +1624,34 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 在流开始前就做了，于是一个正在限流的号被当成健康号，粘性还会把
 				// 整个会话钉在它身上，后续每轮都失败。
 				kind := upstream.FrameKind(errFrame)
+				traceError(r, kind.String())
 				h.applyErrorPolicy(acct.UID, kind, errFrame, bareModel, nil)
+				dropStickyIfDisabled(acct.UID)
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
 				log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame kind=%s payload=%s",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(errFrame, 200))
+			case sErr != nil && r.Context().Err() == nil && stats.readErr != nil:
+				st.outcome = reqlog.OutcomeStreamError
+				code := "upstream_stream_error"
+				if isUpstreamTimeout(stats.readErr, false) {
+					code = "upstream_stream_timeout"
+				}
+				traceError(r, code)
+				// 未开流时仍可正确返回 502；开流后只发明确错误帧，不另写 HTTP 头。
+				if streamOut.status == 0 {
+					st.status = http.StatusBadGateway
+					st.outcome = reqlog.OutcomeHTTPError
+					writeOpenAIError(w, st.status, code, "upstream stream interrupted before first frame")
+				} else {
+					fmt.Fprintf(streamOut, "data: {\"error\":{\"code\":%q,\"message\":\"upstream stream interrupted\"}}\n\n", code)
+					streamOut.Flush()
+				}
+			case sErr != nil && r.Context().Err() != nil:
+				st.outcome = reqlog.OutcomeInterrupted
+				traceError(r, "client_canceled")
 			case sErr != nil:
+				traceError(r, "client_interrupted")
 				// 客户端写失败（断连）：上游帧无恙，账号健康——账号侧照常记成功
 				// （与 default 同语义），请求日志归为 Interrupted（人已走，未完成）。
 				st.outcome = reqlog.OutcomeInterrupted
@@ -1622,7 +1703,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				log.Printf("WARN: [server] stream acct=%s model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
 					logfmt.Label(acct.UID, acct.Nickname), bareModel, m, len(declaredTools))
 			}
-			st.ttfb = stats.TTFB()
 			// usage 缺失时保留 chatStat.toks 的 -1 哨兵（观测缺失 → 显示 "-"），
 			// 不写入零值——否则「没观测到 usage」被伪造成「测得 0 token」，
 			// 与非流式走 completionTokens 返回 -1 的口径不一致。
@@ -1638,15 +1718,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					h.cfg.Pool.NoteModelCost(acct.UID, bareModel, credit, total)
 				}
 			}
-			rc.Close()
 			return
 		}
-		resp, err := upstream.Aggregate(rc)
-		rc.Close()
+		var first time.Time
+		resp, err := upstream.AggregateTimed(rc, func() { first = time.Now(); lease.FirstFrame() })
+		st.observeHop(hop, first, time.Now())
+		lease.EndAttempt()
 		if err != nil {
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			if canceled() {
+				return
+			}
+			code := "upstream_parse"
+			if isUpstreamTimeout(err, false) {
+				code = "upstream_stream_timeout"
+			}
+			traceError(r, code)
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
-			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
+			writeOpenAIError(w, http.StatusBadGateway, code, err.Error())
 			st.status = http.StatusBadGateway
 			st.outcome = reqlog.OutcomeHTTPError
 			return
@@ -1669,7 +1758,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.cacheHit, st.cacheMiss, st.hasCache = int64(hit), int64(miss), true
 			}
 		}
-		recordAttempt(acct.UID, usageDeltaFromResponse(resp), credit, hasCredit, attemptStarted, 0)
+		recordAttempt(acct.UID, usageDeltaFromResponse(resp), credit, hasCredit, attemptStarted, first.Sub(attemptStarted))
 		if st.hasCache {
 			cacheMissWarn.noteCacheTokens(bareModel, st.promptTokens, st.cacheHit, st.cacheMiss)
 		}
@@ -1737,7 +1826,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				code = "waf_ip_blocked"
 				msg = "waf ip-level block: upstream firewall is blocking the gateway IP, rotation stopped; retry after the block window expires"
 			}
-		case upstream.ErrModelBlocked:
+		case upstream.ErrModelBlocked, upstream.ErrModelUnsupported:
 			// 11102「该后端无此模型」：上游原文（下方统一透传）已经写清了原因，但
 			// code 此前停在默认的 no_healthy_account —— 那是"服务端过载"的语义，
 			// 客户端据此会不断重试（#81 里就是 503 → 客户端自动重试 5 次），而真正
@@ -1787,6 +1876,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", retryAfterSeconds(status))
 		}
 	}
+	if canceled() {
+		return
+	}
+	if code == "upstream_timeout" {
+		hint = "upstream did not respond in time; no account was penalized"
+	}
+	traceError(r, code)
 	writeOpenAIErrorHint(w, status, code, msg, hint)
 	st.status = status
 	st.outcome = reqlog.OutcomeHTTPError
@@ -1812,8 +1908,8 @@ func retryAfterSeconds(status int) string {
 // 其实只是排队久了。issue #34 报的正是这个，维护者也确认「速率计算时并没有减去
 // 首token到达时间」。
 //
-// ttfb<=0 表示没有观测：非流式回复天然没有「首个 data 帧」（日志里那一列记的是
-// "-"）。此时不猜、不扣——凭空假定一个 TTFB 会把分母推向零、把速率抬成虚高，
+// ttfb<=0 表示没有观测。非流式聚合也以实际读到的首个上游 data 帧为准。
+// 没测到时不猜、不扣——凭空假定一个 TTFB 会把分母推向零、把速率抬成虚高，
 // 比不扣更糟。只有真测到才扣。
 //
 // 同理，ttfb 不小于总耗时时（时钟粒度、或 TTFB 落在计时终点之后）退回端到端耗时，
@@ -1987,6 +2083,21 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block")
 	case upstream.ErrSessionDead:
 		h.cfg.Pool.Disable(uid, "12153 session dead")
+	case upstream.ErrSessionRevoked:
+		// 上游明确撤销登录会话（401 + WWW-Authenticate "Session has been revoked"）：
+		// 不依赖本地到期时间，直接标记为需重新登录；同 UID 重新登录后会热加载恢复。
+		h.cfg.Pool.Disable(uid, "session revoked: re-login required")
+	case upstream.ErrModelOffline:
+		// 11166：模型暂时离线，与账号无关。按域记短 TTL 避让 + 账号级模型退避，
+		// 不冷却账号、不喂熔断计数。
+		realm := ""
+		if a := h.cfg.Pool.AuthByUID(uid); a != nil {
+			realm = a.Realm()
+		}
+		if h.modelOffline != nil && realm != "" {
+			h.modelOffline.Deny(realm, model)
+		}
+		h.cfg.Pool.BlockModelBackoff(uid, model, "11166 model offline")
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。
@@ -2041,6 +2152,11 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		// （与 6004 同域），选号侧 healthyForModel 对该账号自动避开该模型。
 		// 立即换号（本轮 continue），该账号该模型冷却，下次选号避开。
 		h.cfg.Pool.BlockModelBackoff(uid, model, upstream.ModelBlockReason)
+	case upstream.ErrModelUnsupported:
+		// 11103「Backend [x] is not supported」：模型后端配置不支持（如图片/视频等非 chat
+		// 模型被当 chat 调用）。模型级问题，不罚账号；同样按 (账号, 模型) 负缓存避让，
+		// 该域所有账号都命中后 /v1/models 自动隐藏该模型（ModelBlockedRealm）。
+		h.cfg.Pool.BlockModelBackoff(uid, model, "11103 model backend unsupported")
 	case upstream.ErrModelNotAllowed:
 		// 11158「模型对当前账号类型不可用」：账号本身没问题（码是好的、额度也在），
 		// 换号没有意义——同类型账号全都没有这个模型的权限。所以：
@@ -2048,7 +2164,14 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		//   2) 仍然给当前 (账号,模型) 打一个负缓存，避免本轮继续撞；
 		//   3) 不 NoteError / 不冷却该账号。
 		if h.modelDeny != nil {
-			h.modelDeny.Deny(model)
+			// 黑名单按域隔离：CN 的权限结论不外推到 global 同名模型。
+			realm := ""
+			if a := h.cfg.Pool.AuthByUID(uid); a != nil {
+				realm = a.Realm()
+			}
+			if realm != "" {
+				h.modelDeny.Deny(realm, model)
+			}
 		}
 		h.cfg.Pool.BlockModelBackoff(uid, model, "11158 model not allowed for user type")
 	default:

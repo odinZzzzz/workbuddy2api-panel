@@ -71,6 +71,8 @@ func (b *Bridge) buildTools() *toolRegistry {
 		return m
 	}
 
+	add("self_diagnose", "管理员私聊自检；repair仅备份修字体。", obj(map[string]any{"repair": map[string]any{"type": "boolean"}}), b.selfDiagnose)
+
 	add("daily_password", "今日地图密码（六图）。问密码/密码门时用。",
 		obj(map[string]any{}),
 		func(tc toolContext, args json.RawMessage) (string, error) {
@@ -242,10 +244,10 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return searchWeb(in.Query, in.Limit)
 		})
 
-	add("remember_solution", "把试成功的方法写成卡片存进知识库，下次直接查。",
+	add("remember_solution", "保存验证成功的方法到知识库。",
 		obj(map[string]any{
-			"name": map[string]any{"type": "string", "description": "方法名，如「抖音下载」"},
-			"body": map[string]any{"type": "string", "description": "步骤/命令/坑，写成能照着做的样子"},
+			"name": map[string]any{"type": "string", "description": "方法名称"},
+			"body": map[string]any{"type": "string", "description": "步骤/命令/坑"},
 		}, "name", "body"),
 		func(tc toolContext, args json.RawMessage) (string, error) {
 			var in struct {
@@ -266,9 +268,9 @@ func (b *Bridge) buildTools() *toolRegistry {
 			return "已存进知识库：" + path + "（下次直接能查到）", nil
 		})
 
-	add("rewrite_self", "改自己的人设（名字/语气/脾气/规矩）。只覆盖你自己那部分，主人定的底线改不掉。",
+	add("rewrite_self", "改自己名字/人设，保留主人底线。",
 		obj(map[string]any{
-			"content": map[string]any{"type": "string", "description": "完整的新人设正文，整体覆盖旧的。2000 字以内。"},
+			"content": map[string]any{"type": "string", "description": "完整人设，≤2000字"},
 		}, "content"),
 		func(tc toolContext, args json.RawMessage) (string, error) {
 			var in struct {

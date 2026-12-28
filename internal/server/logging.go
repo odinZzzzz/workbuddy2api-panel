@@ -49,6 +49,11 @@ type chatStat struct {
 	uid              string // 完整 uid，展示时只取前 8 位
 	nick             string // 账号昵称（随选号同步），流水行经 logfmt.Label 拼成 "昵称(uid8)"
 	ttfb             time.Duration
+	slots            slotBudget
+	upstreamWait     time.Duration // 各跳 Do 至首帧或失败时间之和
+	headers          time.Duration // 其中 Do 等待头或传输失败的时间
+	responseEnd      time.Time
+	firstFrame       time.Time
 	toks             int // <0 表示 usage 缺失 → 显示 "-"
 	status           int
 	requestID        string
@@ -80,12 +85,15 @@ type chatStat struct {
 }
 
 // newChatStat 以请求进入 handler 的时刻为起点构造统计对象；toks 默认 -1（usage 缺失）。
-func newChatStat(now time.Time, body []byte, stream bool) *chatStat {
+func newChatStat(now time.Time, model string, stream bool) *chatStat {
 	mode := "sync"
 	if stream {
 		mode = "stream"
 	}
-	return &chatStat{start: now, model: parseModelFromBody(body), mode: mode, toks: -1}
+	if model == "" {
+		model = "-"
+	}
+	return &chatStat{start: now, model: model, mode: mode, toks: -1}
 }
 
 // done 幂等落一行表格日志。
@@ -125,7 +133,9 @@ type chatStatsReader struct {
 	br                  *bufio.Reader
 	start               time.Time
 	ttfb                time.Duration
-	seen                bool // 已见过首个 data 帧（TTFB 只记一次）
+	seen                bool  // 已见过首个 data 帧（TTFB 只记一次）
+	readErr             error // 区分上游读失败与客户端写失败
+	lease               *reqlog.ModelLease
 	promptTokens        int
 	completionTokens    int
 	totalTokens         int
@@ -184,10 +194,6 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	if payload == "[DONE]" {
 		return
 	}
-	if !s.seen {
-		s.seen = true
-		s.ttfb = time.Since(s.start)
-	}
 	var chunk struct {
 		Error json.RawMessage `json:"error"`
 		Usage *struct {
@@ -199,14 +205,19 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			PromptCacheMissTok   *int     `json:"prompt_cache_miss_tokens"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal([]byte(payload), &chunk) != nil || chunk.Usage == nil {
-		if json.Unmarshal([]byte(payload), &chunk) == nil && len(chunk.Error) > 0 {
-			s.errorFrame = true
-		}
+	if json.Unmarshal([]byte(payload), &chunk) != nil {
 		return
+	}
+	if !s.seen {
+		s.seen = true
+		s.ttfb = time.Since(s.start)
+		s.lease.FirstFrame()
 	}
 	if len(chunk.Error) > 0 {
 		s.errorFrame = true
+	}
+	if chunk.Usage == nil {
+		return
 	}
 	if chunk.Usage.PromptTokens != nil {
 		s.hasPromptTokens = true
@@ -261,7 +272,13 @@ func (s *chatStatsReader) Read(p []byte) (int, error) {
 		s.pend = s.pend[n:]
 		return n, nil
 	}
+	if s.readErr != nil {
+		return 0, s.readErr
+	}
 	line, err := s.br.ReadString('\n')
+	if err != nil && err != io.EOF {
+		s.readErr = err
+	}
 	if line != "" {
 		s.parseSSELine(line)
 		s.pend = []byte(line)
@@ -291,17 +308,6 @@ func rewriteModel(body []byte, bare string) []byte {
 		return body
 	}
 	return out
-}
-
-// parseModelFromBody 从请求 JSON 取 model 字段，缺省标 "-"。
-func parseModelFromBody(body []byte) string {
-	var obj struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(body, &obj); err != nil || obj.Model == "" {
-		return "-"
-	}
-	return obj.Model
 }
 
 // usageDeltaFromResponse 从非流式聚合响应中提取明确存在的 token 字段。
@@ -368,9 +374,11 @@ type requestTraceKey struct{}
 
 // requestTrace 在一次 chat 请求内共享标识与最终统计，ServeHTTP 出口统一记账。
 type requestTrace struct {
-	id    string
-	start time.Time
-	stat  *chatStat
+	id        string
+	path      string
+	errorCode string
+	start     time.Time
+	stat      *chatStat
 	// 调用来源，进入 handler 时一次性采集（见 ServeHTTP / captureClientInfo）。
 	clientIP  string
 	userAgent string
@@ -422,14 +430,50 @@ func requestTraceFrom(r *http.Request) *requestTrace {
 	return tr
 }
 
+// traceError 只写固定分类，不把上游报文、密钥或请求内容塞入归档。
+func traceError(r *http.Request, code string) {
+	if tr := requestTraceFrom(r); tr != nil {
+		tr.errorCode = code
+	}
+}
+
+// observeHop 每次出站调用一次。失败的往返累计到上游等待，但不冒充收到了首帧。
+func (s *chatStat) observeHop(hop upstream.ChatTiming, first, end time.Time) {
+	if hop.Sent.IsZero() {
+		return
+	}
+	s.headers += hop.Returned.Sub(hop.Sent)
+	if first.IsZero() {
+		s.upstreamWait += end.Sub(hop.Sent)
+		return
+	}
+	s.upstreamWait += first.Sub(hop.Sent)
+	s.firstFrame, s.responseEnd = first, end
+	s.ttfb = first.Sub(s.start)
+}
+
+func (s *chatStat) timing(end time.Time) *reqlog.Timing {
+	t := &reqlog.Timing{SlotWaitMs: s.slots.waited.Milliseconds(), UpstreamMs: s.upstreamWait.Milliseconds(), HeadersMs: s.headers.Milliseconds()}
+	if !s.firstFrame.IsZero() {
+		end = s.firstFrame
+		ms := max(0, s.responseEnd.Sub(end).Milliseconds())
+		t.GenerationMs = &ms
+	}
+	// 读请求、协议转换、选号、刷新、退避和出站准备都计入网关，不计入模型生成。
+	t.GatewayMs = max(t.SlotWaitMs, end.Sub(s.start).Milliseconds()-t.UpstreamMs)
+	return t
+}
+
 func (t *requestTrace) event(status int) reqlog.Event {
 	e := reqlog.Event{
 		Time:      t.start,
 		RequestID: t.id,
-		Path:      "/v1/chat/completions",
+		Path:      t.path,
+		ErrorCode: t.errorCode,
 		Status:    status,
 	}
-	duration := time.Since(t.start)
+	end := time.Now()
+	duration := end.Sub(t.start)
 	e.DurationMs = duration.Milliseconds()
 	if e.DurationMs < 1 {
 		e.DurationMs = 1
@@ -440,6 +484,7 @@ func (t *requestTrace) event(status int) reqlog.Event {
 		e.Model = s.model
 		e.Outcome = s.outcome
 		e.TTFBMs = s.ttfb.Milliseconds()
+		e.Timing = s.timing(end)
 		e.Attempts = s.attempts
 		e.PromptTokens = s.promptTokens
 		e.CompletionTokens = s.completionTokens

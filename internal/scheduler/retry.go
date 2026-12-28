@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/linguo2625469/workbuddy2api-panel/internal/logfmt"
+	"github.com/linguo2625469/workbuddy2api-panel/internal/safego"
 	"github.com/linguo2625469/workbuddy2api-panel/internal/upstream"
 )
 
@@ -119,6 +120,7 @@ func (s *Scheduler) pokeRetryWake() {
 // 与 Run / StartBalanceRefresh 并列启动（见 cmd/server/main.go）。
 func (s *Scheduler) StartRetryWorker(ctx context.Context) {
 	go func() {
+		defer safego.Recover("scheduler retry worker")
 		for {
 			wait := retrySweepInterval
 			if due, ok := s.nextRetryDue(); ok {

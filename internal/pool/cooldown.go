@@ -480,6 +480,48 @@ func (p *Pool) ModelBlocked(model string) ModelBlockStatus {
 	return st
 }
 
+// ModelBlockedRealm 与 ModelBlocked 同口径，但**只看指定 realm 的账号**。
+//
+// 为什么需要按域：CN 与 Global 的模型目录、模型权限、后端互相独立，同名裸模型
+// （如 hy3 / wb-lite）可能在一边可用、另一边 11102。跨域汇总会把「另一个域还能用」
+// 当成「本域也能用」，于是本域选号已全部被模型冷却挡住却仍报 no_healthy_account，
+// 模型目录也把不可用模型继续列出来。realm 为空时退化为全池口径（兼容旧调用）。
+func (p *Pool) ModelBlockedRealm(realm, model string) ModelBlockStatus {
+	if realm == "" {
+		return p.ModelBlocked(model)
+	}
+	if model == "" {
+		return ModelBlockStatus{}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+
+	var st ModelBlockStatus
+	for _, e := range p.byUID {
+		if e.disabled || e.paused || e.a.Realm() != realm {
+			continue
+		}
+		if !e.modelCooled(now, model) {
+			return ModelBlockStatus{}
+		}
+		st.Count++
+		if mc, ok := e.modelCooldowns[model]; ok {
+			if st.Reason == "" {
+				st.Reason = mc.Reason
+			}
+			if !mc.Until.IsZero() && (st.Until.IsZero() || mc.Until.Before(st.Until)) {
+				st.Until = mc.Until
+			}
+		}
+	}
+	if st.Count == 0 {
+		return ModelBlockStatus{}
+	}
+	st.Blocked = true
+	return st
+}
+
 // CooldownSoftRate 429/限流文案的**账号级**软冷却入口（handler.applyErrorPolicy 调用）。
 //
 // 语义：

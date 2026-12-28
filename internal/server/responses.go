@@ -408,6 +408,10 @@ func (w *responsesWriter) WriteHeader(code int) {
 	if code != http.StatusOK {
 		// 上游/网关错误：原样透传状态码与 body（chat 侧已组装好 OpenAI 错误 JSON）
 		w.passthrough = true
+		if retry := w.header.Get("Retry-After"); retry != "" {
+			w.dst.Header().Set("Retry-After", retry)
+		}
+		w.dst.Header().Set("Content-Type", "application/json")
 		w.dst.WriteHeader(code)
 	}
 }

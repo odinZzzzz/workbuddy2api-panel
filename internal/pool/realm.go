@@ -93,25 +93,23 @@ func (p *Pool) WeightedAvailableUIDsForModelRealm(model, realm string) []string 
 }
 
 // StickyAvailableUIDsForModelRealm 会话粘性**校验**口径的 realm 感知可用列表：
-// 与 WeightedAvailableUIDsForModelRealm 同样做 realm 过滤 + healthyForModel + 积分保底，
-// 但**不含 inFlightFull**、也不做快过期加权（校验只需集合，不需要权重）。
+// 只按 realm 过滤 + 排除「永久不可用」（禁用/暂停），**不含 inFlightFull，也不排除
+// 冷却/熔断/6004 限额/积分保底**。
 //
-// 为什么必须单独一个入口：校验绑定和分配新号是两种不同判断。分配时避开满载号是对的，
-// 但校验时把"账号忙"读成"绑定失效"会让并发稍高就把会话打散到不同账号，每次打散都
-// 作废上游 prompt cache 的整个前缀。详见 Pool.StickyAvailableUIDsForModel 的注释。
+// 为什么必须单独一个入口、且判据比分配口径宽松得多：校验绑定和分配新号是两种不同判断。
+// 目标是「一个会话钉死一个号」，所以只有账号永久失去意义（被移除/禁用/暂停）才算
+// 绑定失效；冷却这类有到期时刻的状态一律保留绑定，由 PickByUIDForModelReason 在实际
+// 取号时返回 cooling/floor，handler 只让这一单回落、不动绑定。
+// 详见 Pool.StickyAvailableUIDsForModel 的注释。
 func (p *Pool) StickyAvailableUIDsForModelRealm(model, realm string) []string {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	now := time.Now()
 	uids := make([]string, 0, len(p.byUID))
 	for uid, e := range p.byUID {
 		if realm != "" && e.a.Realm() != realm {
 			continue
 		}
-		if !e.healthyForModel(now, model) {
-			continue
-		}
-		if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
+		if e.disabled || e.paused {
 			continue
 		}
 		uids = append(uids, uid)

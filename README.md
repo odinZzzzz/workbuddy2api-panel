@@ -175,7 +175,7 @@ curl -sN http://localhost:7863/v1/chat/completions \
 | `features.sanitize_blacklist_fingerprints` | `true` | 出站请求体黑名单指纹脱敏 |
 | `schedule.*_enabled` / `schedule.*_hours` | 见[定时任务](#定时任务) | 五类任务的开关与整点时点；`*_hours` 空数组 = 回落默认（不是禁用） |
 | `upstream.user_agent` | 空 | 出站 UA 覆盖（空 = `CLI/2.63.2 CodeBuddy/2.63.2`）。官网「使用端」列按此归因 |
-| `pool.max_in_flight` / `pool.max_in_flight_global` | `3` / `2` | 单账号在途上限（global 域风控更紧，压低并发） |
+| `pool.max_in_flight` / `pool.max_in_flight_global` | `3` / `2` | 单账号在途上限 / Global 域单账号覆盖值（0 回落前者），不是全网关上限 |
 | `pool.prefer_expiring` / `pool.expiring_soon` | `true` / `168h` | 积分到期偏好总开关 / 到期统计窗口 |
 | `pool.credit_floor` | `0`（关） | **积分保底**：余额低于该值时不再参与实测收费模型（tier 2）的选号，防止把余额打穿导致连免费模型都被 402 到次日；免费 / 无观测层不受限 |
 | `session_sticky.enabled` / `.ttl` / `.gc_interval` | `true` / `30m` / `5m` | 会话粘性开关 / 绑定 TTL（滚动续期）/ GC 周期 |
@@ -295,11 +295,15 @@ curl -sN http://localhost:7863/v1/chat/completions \
 | 端点 | 鉴权 | 说明 |
 |---|---|---|
 | `POST /v1/chat/completions` | Bearer | OpenAI 兼容补全，流式 / 非流式；请求体不设网关侧上限，超限由上游如实返回 |
-| `GET /v1/models` | Bearer | 模型列表（动态拉取，缓存 1h，失败 5min 负缓存）；每模型带 `context_length` / `max_output_tokens` / 思考档位 / 倍率等上游字段 |
+| `GET /v1/models` | Bearer / x-api-key | 模型列表（CN 缓存 10min，Global 1h，失败 5min 负缓存）；过滤屏蔽项、整域模型冷却和当前令牌白名单之外的模型 |
 | `GET /status` | Bearer | 账号汇总 + 每账号详情（积分 / 冷却 / 熔断 / 在途 / 粘性）+ `model_locks`（按「域 + 模型」的限流视图）+ `degrade_scopes` + `repair_active` |
 | `GET /healthz` | 无 | 有可用账号返回 200，否则 503；响应带 `service` 字段与 `X-Service` 头 |
 
-仅当 `api_key` 非空才校验 `Authorization: Bearer <api_key>`；`/healthz` 恒无鉴权。
+同步模型使用 `GET /v1/models`，管理面板的 `/panel/api/models` 只认管理员密钥。`/healthz` 恒无鉴权。
+
+**按域屏蔽模型**：在 `state_file` 的同一目录放置 `blocked_models.json`，例如 `["global:hy3", "cn:hy4-preview-f"]`。只接受明确的 `cn:` / `global:` 模型 ID；不支持通配符。根目录的 `blocked_models.example.json` 是个人免费账号的一次筛选示例，不会默认加载。缺少文件或写 `[]` 表示不设人工屏蔽；已有文件格式错误会阻止启动。
+
+修改后重启网关。屏蔽同时作用于同步目录、面板和推理入口；旧客户端点名时返回 `400 model_unavailable`，`auto:` 只尝试未屏蔽的域。屏蔽不因缓存过期而解除，账号权限升级后可移除对应条目再重启。下游如已保存旧清单，请重新同步并移除旧映射。
 
 ```json
 {"healthy": 2, "total": 3, "service": "workbuddy2api"}
@@ -318,6 +322,7 @@ curl -sN http://localhost:7863/v1/chat/completions \
 | 视图 | 功能 |
 |---|---|
 | **账号池** | 统计条 + 账号表（健康色条 / 积分量条 / 成功失败计数 / 在途 / 最近用量与延迟）；单号签到 · 余额 · 任务 · 解冻 · 禁用 · 移除，批量签到 / 旅行 / 活跃 / 保活；下方**模型锁池**表列出被按模型限流的模型与解锁倒计时 |
+| **并发监控** | `#flight` 每 10 秒读取一次轻量快照（在途、峰值、单号上限、令牌、模型、首帧 P50/P95 和最近分段耗时），数据未变化时不重绘；仅在该页可见时轮询，不触发余额刷新 |
 | **用量** | 指标卡（请求 / token / 失败 / 平均延迟）+ Token 时序图 + 按账号 / 模型 / 域切换的明细 + 积分扣除历史（折算「积分 / 1M Token」） |
 | **积分构成** | 积分到期分布（按批次到期日聚合）+ 账号对比 + 逐包明细（其余未用完包折叠） |
 | **任务中心** | 全账号待办扫描 → 排队执行（账号内串行，账号间并发 1-3），进度实时更新，见[任务体系](#-成长任务一键完成1718) |
@@ -336,7 +341,7 @@ curl -sN http://localhost:7863/v1/chat/completions \
 
 | 分组 | 端点 |
 |---|---|
-| 只读 | `GET overview` · `usage`（`hours` 或 `from`/`to`）· `packages` · `models` · `model_probes` · `logs` · `request_metrics` · `request_logs` · `config` · `tasks/queue` · `school/vouchers` · `degrade/scopes` · `repair/memory` |
+| 只读 | `GET overview` · `usage`（`hours` 或 `from`/`to`）· `packages` · `models` · `model_probes` · `logs` · `request_metrics` · `request_logs` · `flight`（并发监控轻量快照）· `config` · `tasks/queue` · `school/vouchers` · `degrade/scopes` · `repair/memory` |
 | 账号运维 | `POST accounts/{uid}/checkin` · `balance` · `revive` · `disable` · `remove`；`POST checkin_all` · `travel_all` · `activity_all` · `keepalive_all` · `balance_all` |
 | 任务 | `GET accounts/{uid}/tasks`；`POST accounts/{uid}/tasks/accept` · `accept_all` · `claim` · `auto` · `auto_all`；`POST tasks/scan_all` · `tasks/run_queue` |
 | 添加账号 | `POST login/start` · `GET login/poll` · `GET login/regions` · `POST import/cockpit` |
@@ -351,13 +356,19 @@ curl -sN http://localhost:7863/v1/chat/completions \
 
 ## 请求级日志
 
-每个 `/v1/chat/completions` 请求结束输出一行表格日志（stdout，无落盘文件）：
+`/v1/chat/completions`、`/v1/messages` 和 `/v1/responses` 各按原入口记一次。`request_metrics.in_flight` 为接入数（含鉴权期间），`inference` 为已通过鉴权和模型准入的推理数；模型按请求模型分组，轮转不重复计数。子令牌占用按实际放行的各 API 统计，关闭限流仍计数；账号只在租约期内计数。峰值不落盘。
+
+粘性号占满时先短等再借号，不改绑；普通轮转同样原子选号并占位。整个请求共用 500ms 等位预算，耗尽后仍满载返回 `429 pool_busy` 和 `Retry-After: 1`，不与令牌限流或上游超时混淆。参考 [misakano7545 的满载原因判定和分段观测](https://github.com/misakano7545/workbuddy2api-panel/tree/4ea2c1644a0938dd994af9d3f6b6001c4f4c001e)。
+
+请求记录 `timing`：首帧前的网关处理 `gateway_ms`（含 `slot_wait_ms`）和各次上游等待 `upstream_ms`（含 HTTP 发起至返回响应头或失败的 `headers_ms`）分开计。`generation_ms` 从首个有效 SSE 数据帧到读完或中断，含转发耗时；没有首帧则省略。旧归档没有分段时显示 `—`。输入达到 30 万 / 50 万 token 的提示按上游返回值展示，不截断请求。
+
+进入推理处理器的请求结束后输出一行表格日志（stdout）：
 
 ```text
 | #001 | 18:31:31 | deepseek-v4 | stream | 200 | uid=0851ce35 | TTFB=801ms | tok=60 | 23.5tok/s | total=2.6s |
 ```
 
-字段依次为：进程级序号、结束时刻、模型、模式（`stream` / `sync`）、状态码、uid 前 8 位、首帧耗时（非流式为 `-`）、输出 token 数 / 速率 / 总时长；撞修复逻辑时额外带 `repair=L2:ab12cd34`。**不含**任何 token 或 `api_key` 明文。
+字段依次为：进程级序号、结束时刻、模型、模式（`stream` / `sync`）、状态码、uid 前 8 位、首帧耗时（流式和非流式统一测量上游数据帧，无观测为 `-`）、输出 token 数 / 速率 / 总时长；撞修复逻辑时额外带 `repair=L2:ab12cd34`。**不含**任何 token 或 `api_key` 明文。
 
 ## 部署运维
 

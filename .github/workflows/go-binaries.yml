@@ -69,11 +69,30 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: go vet
+        run: |
+          go vet ./...
+          (cd qqbot && go vet ./...)
       # ubuntu runner 自带 node → panel 包的 JS 运行时冒烟测试（TestAppJSTopLevelSmoke）会真实执行
-      - run: go test ./...
+      # 覆盖率闸门（REVIEW 中期 6：go vet + 全量测试 + 覆盖率阈值，不达标不合并）
+      # 两个独立 Go module 都跑：根（网关+面板）+ qqbot/（QQ bot）
+      - name: 全量测试 + 覆盖率闸门（根 + qqbot）
+        run: bash scripts/coverage-gate.sh
+
+  rust-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      # qqbot-rs：零外部依赖的 Rust sidecar（JSON/DSML 解析、ΔState、优先队列、受控执行等）
+      - name: qqbot-rs cargo test
+        working-directory: qqbot-rs
+        run: cargo test --offline
 
   build:
-    needs: test
+    needs: [test, rust-test]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -138,7 +157,7 @@ jobs:
   # tag push（或 dispatch 指定 tag）才发布：校验 tag == 源码版本（-ci 演练 tag 豁免）
   # → 汇总资产 → 建/更新 Release
   publish:
-    needs: [test, build]
+    needs: [test, rust-test, build]
     if: needs.test.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:

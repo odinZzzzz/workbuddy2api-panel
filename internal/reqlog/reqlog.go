@@ -63,22 +63,25 @@ type Config struct {
 // 归档里不会出现来源字段）——来源信息比 token 计数敏感，运营可自行决定是否落盘。
 // 仍然不写提示词、响应正文、Authorization 或其它凭证。
 type Event struct {
-	Time             time.Time `json:"time"`
-	RequestID        string    `json:"request_id"`
-	Path             string    `json:"path"`
-	Account          string    `json:"account,omitempty"`
-	Model            string    `json:"model,omitempty"`
-	Status           int       `json:"status"`
-	OK               bool      `json:"ok"`
-	Outcome          string    `json:"outcome"`
-	DurationMs       int64     `json:"duration_ms"`
-	TTFBMs           int64     `json:"ttfb_ms,omitempty"`
-	Attempts         int       `json:"attempts,omitempty"`
-	PromptTokens     int64     `json:"prompt_tokens,omitempty"`
-	CompletionTokens int64     `json:"completion_tokens,omitempty"`
-	TotalTokens      int64     `json:"total_tokens,omitempty"`
-	Credit           float64   `json:"credit,omitempty"`
-	HasCredit        bool      `json:"credit_known"`
+	Time       time.Time `json:"time"`
+	RequestID  string    `json:"request_id"`
+	Path       string    `json:"path"`
+	Account    string    `json:"account,omitempty"`
+	Model      string    `json:"model,omitempty"`
+	Status     int       `json:"status"`
+	OK         bool      `json:"ok"`
+	Outcome    string    `json:"outcome"`
+	DurationMs int64     `json:"duration_ms"`
+	TTFBMs     int64     `json:"ttfb_ms,omitempty"`
+	// Timing 只在实际计时的请求上出现；历史记录和没有首帧的请求不伪造零耗时。
+	Timing           *Timing `json:"timing,omitempty"`
+	ErrorCode        string  `json:"error_code,omitempty"` // 固定分类，不记录上游正文或凭据
+	Attempts         int     `json:"attempts,omitempty"`
+	PromptTokens     int64   `json:"prompt_tokens,omitempty"`
+	CompletionTokens int64   `json:"completion_tokens,omitempty"`
+	TotalTokens      int64   `json:"total_tokens,omitempty"`
+	Credit           float64 `json:"credit,omitempty"`
+	HasCredit        bool    `json:"credit_known"`
 	// CacheHitTokens / CacheMissTokens 上游前缀缓存命中/未命中 token（issue #92）。
 	// 上游未回该维度时两者皆零值省略；hit=0 + miss>0 即整段未命中。
 	CacheHitTokens  int64  `json:"cache_hit_tokens,omitempty"`
@@ -117,29 +120,37 @@ type ArchiveStats struct {
 
 // Snapshot 一次面板读取的完整指标快照。
 type Snapshot struct {
-	StartedAt       time.Time    `json:"started_at"`
-	Completed       int64        `json:"completed"`
-	InFlight        int64        `json:"in_flight"`
-	Succeeded       int64        `json:"succeeded"`
-	Failed          int64        `json:"failed"`
-	SuccessRate     float64      `json:"success_rate"`
-	HTTPSuccessRate float64      `json:"http_success_rate"`
-	AvgDurationMs   float64      `json:"avg_duration_ms"`
-	Recent          []Event      `json:"recent"`
-	Archive         ArchiveStats `json:"archive"`
+	StartedAt       time.Time     `json:"started_at"`
+	Completed       int64         `json:"completed"`
+	InFlight        int64         `json:"in_flight"`
+	InFlightPeak    int64         `json:"in_flight_peak"`
+	Models          []ModelFlight `json:"models"`
+	GlobalKey       Flight        `json:"global_key"`
+	Inference       Inference     `json:"inference"`
+	Succeeded       int64         `json:"succeeded"`
+	Failed          int64         `json:"failed"`
+	SuccessRate     float64       `json:"success_rate"`
+	HTTPSuccessRate float64       `json:"http_success_rate"`
+	AvgDurationMs   float64       `json:"avg_duration_ms"`
+	Recent          []Event       `json:"recent"`
+	Archive         ArchiveStats  `json:"archive"`
 }
 
 // Recorder 并发安全的有界请求指标与归档记录器。
 type Recorder struct {
-	mu          sync.Mutex
-	started     time.Time
-	inFlight    int64
-	completed   int64
-	succeeded   int64
-	httpSuccess int64
-	durationSum int64
-	recent      []Event
-	archive     *archiveWriter
+	mu           sync.Mutex
+	started      time.Time
+	inFlight     int64
+	inFlightPeak int64
+	models       map[string]*Flight
+	globalKey    Flight
+	inference    Inference
+	completed    int64
+	succeeded    int64
+	httpSuccess  int64
+	durationSum  int64
+	recent       []Event
+	archive      *archiveWriter
 }
 
 // New 创建记录器；Dir 为空或 Enabled=false 时只启用内存指标。
@@ -162,6 +173,7 @@ func (r *Recorder) Begin() {
 	}
 	r.mu.Lock()
 	r.inFlight++
+	r.inFlightPeak = max(r.inFlightPeak, r.inFlight)
 	r.mu.Unlock()
 }
 
@@ -209,11 +221,15 @@ func (r *Recorder) Snapshot() Snapshot {
 	}
 	r.mu.Lock()
 	s := Snapshot{
-		StartedAt: r.started,
-		Completed: r.completed,
-		InFlight:  r.inFlight,
-		Succeeded: r.succeeded,
-		Recent:    append([]Event(nil), r.recent...),
+		StartedAt:    r.started,
+		Completed:    r.completed,
+		InFlight:     r.inFlight,
+		InFlightPeak: r.inFlightPeak,
+		Models:       r.modelFlightsLocked(),
+		GlobalKey:    r.globalKey,
+		Inference:    r.inference,
+		Succeeded:    r.succeeded,
+		Recent:       append([]Event(nil), r.recent...),
 	}
 	if r.completed > 0 {
 		s.Failed = r.completed - r.succeeded

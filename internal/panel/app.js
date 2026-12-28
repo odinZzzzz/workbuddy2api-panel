@@ -11,9 +11,12 @@ let mdFilter = { q: '', realm: '', cap: '', effort: '', promo: '', sort: 'defaul
 let mdAll = [], mdProbes = {}, mdProbeOf = () => undefined;
 let reqFilter = { q: '', outcome: '' };
 let reqEntries = [];
+let logsRowsSig = '';
 let usDim = 'account', usCreditDim = 'account', usSort = 'total';
 let usageData = null;
 let reqRangeState = null; // 请求记录的时间范围（用量页的见 trangeState）
+let tokFilter = { q: '', state: '', sort: 'created' }; // 令牌列表的搜索/状态筛选/排序
+let tokAll = []; // 最近一次拉取的令牌全集（筛选在前端做，翻页/筛选不重新请求）
 
 const $ = id => document.getElementById(id);
 
@@ -115,7 +118,12 @@ const TRANGE_PRESETS = [
   ['0', '全部历史'],
   ['custom', '自定义…'],
 ];
-const TRANGE_DEFAULT = '72';
+// 默认窗口取「近 30 天」而不是「近 3 天」：
+// 用量页是回顾型视图，低频使用时（例如隔几天才调一次模型）72 小时窗口里一条都没有，
+// 页面看起来就是"数据丢了"——实测 2026-11-25 正是这种情形（最后一条请求在 11-20，
+// 72h 窗口返回 totals 全 0，而 hours=0 有 29181 条 / 1988 桶）。30 天既能看到历史，
+// 又不会像「全部历史」那样一次拉满（服务端上限 1440h，仍在范围内）。
+const TRANGE_DEFAULT = '720';
 const trangeStates = new Map(); // hostId → { preset, from: Date|null, to: Date|null }
 
 // dtLocalValue / dtLocalParse 与 <input type=datetime-local> 的取值格式互转
@@ -342,14 +350,16 @@ let lastPackagesAt = 0;
 let expFetching = false;                       // 到期卡片在途标记（防重复打上游）
 const EXP_FRESH_MS = 2 * 60 * 1000;            // 缓存新鲜窗口：2 分钟内复用
 
-const TITLES = { accounts: '账号池', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志' };
+const TITLES = { accounts: '账号池', flight: '并发监控', tokens: '令牌', usage: '用量', packages: '积分构成', taskscenter: '任务中心', models: '模型与档位', config: '配置', logs: '运行日志' };
 function go(v) {
   view = v;
   document.querySelectorAll('.view').forEach(s => s.hidden = s.id !== 'view-' + v);
   document.querySelectorAll('.nav a').forEach(a => a.classList.toggle('on', a.dataset.view === v));
   $('ttl').textContent = TITLES[v];
+  if (v === 'flight') loadFlight(true);
   if (v === 'models' && !$('mdBody').children.length) loadModels();
   if (v === 'config') loadConfig();
+  if (v === 'tokens') loadTokens();
   if (v === 'logs') loadLogs();
   if (v === 'logs') loadRepairMemory();
   if (v === 'usage') loadUsage();
@@ -435,7 +445,7 @@ function renderAccounts(list) {
       '<td>' + tag + note + rateLimits + '</td>' +
       '<td class="cred" title="' + esc(credTip) + '"><div class="n">' + cred + '</div><div class="bar"><i style="width:' + pct + '%"></i></div></td>' +
       '<td class="num">' + (s.success_count || 0) + ' <span style="color:var(--ink-3)">/</span> <span style="color:var(--bad)">' + (s.err_total || 0) + '</span></td>' +
-      '<td class="num">' + (s.in_flight || 0) + '</td>' +
+      '<td class="num">' + flightCell(s, s.in_flight_limit) + '</td>' +
       '<td class="num usage-cell" title="' + esc(usageTitle) + '"><span class="usage-line" aria-label="' + esc(usageTitle) + '">' +
         '<span class="usage-item usage-count"><b>' + req + '</b><em>次</em></span>' +
         '<span class="usage-item usage-total"><b>' + totalTok + '</b>' + totalTokUnit + '</span>' +
@@ -790,6 +800,107 @@ for (const [id, key] of [['mdRealm', 'realm'], ['mdCap', 'cap'], ['mdEffort', 'e
 $('mdReset').onclick = resetModelFilter;
 $('btnModels').onclick = loadModels;
 
+/* ── 实时并发：单接口轻量快照，10 秒刷新；数据没变不重绘 DOM。 ── */
+const FLIGHT_REFRESH_MS = 10000;
+let flightBusy = false, flightSig = '', flightAt = 0;
+async function loadFlight(force) {
+  if (flightBusy || view !== 'flight' || document.hidden) return;
+  if (!force && Date.now() - flightAt < FLIGHT_REFRESH_MS) return;
+  flightBusy = true;
+  flightAt = Date.now();
+  try {
+    const d = await api('flight');
+    if (view !== 'flight') return;
+    const raw = JSON.stringify(d);
+    if (raw !== flightSig) { flightSig = raw; renderFlight(d); }
+    $('flightStamp').textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false }) + ' 更新 · 每 10 秒刷新';
+  } catch (e) {
+    $('flightStamp').textContent = '刷新失败，数据可能已过时：' + e.message;
+  } finally { flightBusy = false; }
+}
+if ($('flightReload')) $('flightReload').onclick = () => loadFlight(true);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && view === 'flight') loadFlight(true); });
+
+function flightN(n) { return Number.isFinite(Number(n)) ? Math.max(0, Math.floor(Number(n))) : 0; }
+function flightCap(n) { return n == null ? '—' : flightN(n) || '不限'; }
+function flightCell(s, limit) {
+  return flightN(s.in_flight) + ' / ' + flightCap(limit) + '<span class="flight-sub">峰值 ' + flightN(s.in_flight_peak) + '</span>';
+}
+function flightRow(label, sub, row, limit) {
+  const n = flightN(row.in_flight), cls = n && n >= limit && limit > 0 ? 'full' : n ? 'active' : '';
+  return '<tr><td><span class="clip" title="' + esc(label) + '">' + esc(label) + '</span>' +
+    '<span class="flight-sub">' + esc(sub) + '</span></td><td class="num ' + cls + '">' + n + '</td>' +
+    '<td class="num">' + flightCap(limit) + '</td><td class="num">' + flightN(row.in_flight_peak) + '</td></tr>';
+}
+function contextTag(prompt) {
+  const n = flightN(prompt);
+  if (n < 300000) return '';
+  return ' <span class="tag ' + (n >= 500000 ? 'bad' : 'warn') + '">' + (n >= 500000 ? '≥50 万' : '≥30 万') + '</span>';
+}
+function phaseMs(ms) { return ms == null ? '—' : Number(ms) === 0 ? '0ms' : fmtMs(ms); }
+function phaseCell(e, withBar) {
+  const t = e && e.timing;
+  if (!t) return e && e.ttfb_ms ? '首帧 ' + fmtMs(e.ttfb_ms) : '—';
+  const values = [t.gateway_ms, t.upstream_ms, t.generation_ms];
+  const total = values.reduce((n, v) => n + flightN(v), 0);
+  const bar = withBar !== false && total ? '<div class="phase-bar" aria-hidden="true">' + values.map(v => '<i style="width:' + (100 * flightN(v) / total).toFixed(2) + '%"></i>').join('') + '</div>' : '';
+  return '<span class="phase-times" title="等位 ' + phaseMs(t.slot_wait_ms) + ' · HTTP 往返至响应头或失败 ' + phaseMs(t.headers_ms) + '">' +
+    phaseMs(values[0]) + ' / <b>' + phaseMs(values[1]) + '</b> / ' + phaseMs(values[2]) + '</span>' + bar;
+}
+function flightPercentile(values, p) {
+  if (!values.length) return '—';
+  const ordered = [...values].sort((a, b) => a - b);
+  return phaseMs(ordered[Math.ceil(ordered.length * p) - 1]);
+}
+function renderFlight(m) {
+  m = m || {};
+  const rows = (m.recent || []).filter(Boolean), accounts = (m.accounts || []).filter(Boolean);
+  const tokens = (m.tokens || []).filter(Boolean), models = (m.models || []).filter(Boolean);
+  const byModel = new Map(), ttfbs = [];
+  let long = 0, veryLong = 0, busy = 0, timeout = 0;
+  for (const e of rows) {
+    if (e.prompt_tokens >= 500000) veryLong++;
+    else if (e.prompt_tokens >= 300000) long++;
+    if (e.error_code === 'pool_busy' || e.error_code === 'token_concurrency_limited') busy++;
+    if (e.error_code === 'upstream_timeout' || e.error_code === 'upstream_stream_timeout') timeout++;
+    if (!e.ok || !e.model) continue;
+    const name = /^(cn|global|auto):/.test(e.model) ? e.model : 'cn:' + e.model;
+    if (!byModel.has(name)) byModel.set(name, {count:0, max:0, times:[]});
+    const s = byModel.get(name);
+    s.count++; s.max = Math.max(s.max, flightN(e.prompt_tokens));
+    if (e.ttfb_ms > 0) { s.times.push(e.ttfb_ms); ttfbs.push(e.ttfb_ms); }
+  }
+  const cap = accounts.filter(a => a.in_flight_limit > 0 && a.in_flight >= a.in_flight_limit).length;
+  const scope = '最近 ' + rows.length + ' 条';
+  const active = m.inference || m;
+  $('flightSummary').innerHTML = usKpi(flightN(active.in_flight), '进行中 · 推理请求', 'c-accent', '启动后峰值 ' + flightN(active.in_flight_peak)) +
+    usKpi(cap + ' / ' + accounts.length, '满载账号', cap ? 'c-warn' : 'c-ok', '健康账号 ' + flightN(m.healthy)) +
+    usKpi(flightPercentile(ttfbs, .95), '首帧 P95', 'c-soft', '成功且已测量 ' + ttfbs.length + ' 条') +
+    usKpi(busy + ' / ' + timeout, '并发拒绝 / 上游超时', busy || timeout ? 'c-warn' : 'c-ok', scope);
+  const wait = flightN(active.waiting_first_frame), gen = flightN(active.generating);
+  $('flightStages').textContent = '网关处理或等位 ' + Math.max(0, flightN(active.in_flight) - wait - gen) + '　·　等待上游首帧 ' + wait + '　·　正在生成 ' + gen;
+  const alert = $('flightAlert');
+  alert.hidden = !(veryLong || long);
+  alert.className = 'flight-alert' + (veryLong ? ' high' : '');
+  alert.textContent = scope + '：输入 30 万至不足 50 万 ' + long + ' 条，达到 50 万 ' + veryLong + ' 条。长上下文可能增加首帧等待，建议压缩历史或另开会话。';
+  $('flightScope').textContent = '峰值自启动起 · 其余指标取' + scope;
+  $('flightRealms').textContent = ['cn','global'].map(realm => realm.toUpperCase() + ' ' + accounts.filter(a => a.realm === realm).reduce((n,a) => n + flightN(a.in_flight), 0)).join(' · ');
+  const empty = n => '<tr><td class="empty" colspan="' + n + '">暂无数据</td></tr>';
+  $('flightAccounts').innerHTML = accounts.map(a => flightRow(a.nickname || '未命名', (a.realm === 'global' ? 'Global' : 'CN') + ' · ' + String(a.uid || '').slice(0,8), a, a.in_flight_limit)).join('') || empty(4);
+  $('flightKeys').innerHTML = (m.auth_required && m.global_key ? flightRow('全局密钥', '仅统计推理', m.global_key, 0) : '') +
+    tokens.map(t => flightRow(t.name || '未命名', 'ID · ' + String(t.id || '').slice(0,8), t, t.max_concurrency)).join('') || empty(4);
+  $('flightModels').innerHTML = models.map(row => {
+    const s = byModel.get(row.model) || {count:0, max:0, times:[]};
+    return '<tr><td>' + esc(row.model) + '</td><td class="num">' + flightN(row.in_flight) + '</td><td class="num">' + flightN(row.in_flight_peak) +
+      '</td><td class="num">' + s.count + '</td><td class="num">' + flightPercentile(s.times, .5) + ' / ' + flightPercentile(s.times, .95) +
+      '</td><td class="num">' + (s.max ? fmtTok(s.max) : '—') + contextTag(s.max) + '</td></tr>';
+  }).join('') || empty(6);
+  $('flightRecent').innerHTML = rows.slice(0,12).map(e => '<tr><td class="num">' + esc(new Date(e.time).toLocaleTimeString('zh-CN',{hour12:false})) +
+    '</td><td>' + esc(e.model || '—') + '<span class="flight-sub">' + esc(e.account || e.path || '') + '</span></td><td>' + reqOutcomeTag(e) +
+    '</td><td class="num">' + (e.prompt_tokens ? fmtTok(e.prompt_tokens) : '—') + contextTag(e.prompt_tokens) + '</td><td class="num">' +
+    phaseMs(e.timing && e.timing.slot_wait_ms) + '</td><td>' + phaseCell(e) + '</td><td class="num">' + fmtMs(e.duration_ms) + '</td></tr>').join('') || empty(7);
+}
+
 /* ── 日志（频道：全部/任务/对话/系统） ─────────────────────────────── */
 let logCh = 'all';
 $('logChips').addEventListener('click', ev => {
@@ -818,7 +929,14 @@ async function loadLogs() {
     // 只有归档关闭时才回落到内存指标，保证没有归档的部署仍能看到最近请求。
     const archiveOn = !!(metrics && metrics.archive && metrics.archive.enabled);
     const recent = archiveOn ? (requestRows.entries || []) : (metrics.recent || []);
-    renderRequestMetrics(metrics, recent);
+    // 请求列表每 5 秒轮询一次：行数据没变就不重建上千行 DOM，摘要仍随指标刷新。
+    renderRequestSummary(metrics || {});
+    const rowsSig = JSON.stringify(recent);
+    if (rowsSig !== logsRowsSig) {
+      logsRowsSig = rowsSig;
+      reqEntries = recent;
+      renderRequestTable();
+    }
     const entries = (d.entries || []).filter(e => logCh === 'all' || e.ch === logCh);
     box.innerHTML = entries.length
       ? entries.map(e => {
@@ -837,7 +955,7 @@ async function loadLogs() {
   } catch (e) { /* 概览已提示 */ }
 }
 
-function renderRequestMetrics(m, entries) {
+function renderRequestSummary(m) {
   m = m || {};
   const a = m.archive || {};
   $('reqSummary').textContent =
@@ -851,6 +969,10 @@ function renderRequestMetrics(m, entries) {
       (a.last_error ? ' · 错误：' + a.last_error : '')
     : '仅内存指标，JSONL 归档已关闭';
 
+}
+
+function renderRequestMetrics(m, entries) {
+  renderRequestSummary(m);
   reqEntries = entries || [];
   renderRequestTable();
 }
@@ -861,7 +983,7 @@ function reqMatch(e, f) {
   f = f || reqFilter;
   if (f.outcome && String(e && e.outcome || '') !== f.outcome) return false;
   if (f.q) {
-    const text = [e && e.client_ip, e && e.user_agent, e && e.model, e && e.account, e && e.request_id]
+    const text = [e && e.client_ip, e && e.user_agent, e && e.model, e && e.account, e && e.request_id, e && e.error_code, e && e.path]
       .filter(Boolean).join(' ').toLowerCase();
     for (const kw of f.q.toLowerCase().split(/\s+/).filter(Boolean)) {
       if (!text.includes(kw)) return false;
@@ -876,13 +998,16 @@ function reqOutcomeTag(e) {
   const cls = outcome === 'success' ? 'ok'
     : outcome === 'interrupted' ? 'warn'
     : outcome ? 'bad' : 'mute';
-  return '<span class="tag ' + cls + '">' + esc(String(e && e.status || '—') + ' ' + label) + '</span>';
+  const code = e && e.error_code;
+  const reason = {pool_busy:'账号并发满', token_concurrency_limited:'令牌并发满', token_rate_limited:'令牌 RPM', upstream_timeout:'上游响应超时', upstream_stream_timeout:'上游读流超时', upstream_stream_error:'上游读流异常', client_canceled:'客户端取消', client_interrupted:'客户端中断', rate_limit_exceeded:'上游限流'};
+  return '<span class="tag ' + cls + '">' + esc(String(e && e.status || '—') + ' ' + label) + '</span>' +
+    (code ? '<span class="flight-sub" title="' + esc(code) + '">' + esc(Object.hasOwn(reason, code) ? reason[code] : code) + '</span>' : '');
 }
 
 function reqTokenCell(e) {
   const total = Number(e && e.total_tokens || 0) ||
     (Number(e && e.prompt_tokens || 0) + Number(e && e.completion_tokens || 0));
-  return total ? fmtTok(total) : '—';
+  return total ? fmtTok(total) + contextTag(e.prompt_tokens) : '—';
 }
 
 function reqCreditCell(e) {
@@ -907,6 +1032,7 @@ function renderRequestTable() {
       '<td>' + reqOutcomeTag(e) + '</td>' +
       '<td>' + esc(e && e.model || '—') + '</td>' +
       '<td>' + esc(e && e.account || '—') + '</td>' +
+      '<td>' + phaseCell(e, false) + '</td>' +
       '<td>' + (ip ? '<span class="clip ip" title="' + esc(ip) + '">' + esc(ip) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '<td>' + (ua ? '<span class="clip" title="' + esc(ua) + '">' + esc(ua) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '<td class="num">' + fmtMs(e && e.duration_ms) + '</td>' +
@@ -914,7 +1040,7 @@ function renderRequestTable() {
       '<td class="num">' + reqCreditCell(e) + '</td>' +
       '<td>' + (rid ? '<span class="clip rid" title="' + esc(rid) + '">' + esc(rid) + '</span>' : '<span class="muted">—</span>') + '</td>' +
       '</tr>';
-  }).join('') || '<tr><td colspan="10" class="empty">' +
+  }).join('') || '<tr><td colspan="11" class="empty">' +
       (reqEntries.length ? '没有符合当前筛选条件的请求记录' : '暂无请求记录') + '</td></tr>';
 
   const filtered = list.length !== reqEntries.length;
@@ -963,6 +1089,8 @@ function requestLogText(e) {
     e && e.client_ip || '—',
     e && e.user_agent || '—',
     fmtMs(e && e.duration_ms),
+    e && e.timing ? '网关 ' + e.timing.gateway_ms + 'ms（等位 ' + e.timing.slot_wait_ms + 'ms） · 上游 ' + e.timing.upstream_ms + 'ms（响应头阶段 ' + e.timing.headers_ms + 'ms） · 生成 ' + (e.timing.generation_ms == null ? '—' : e.timing.generation_ms + 'ms') : '',
+    e && e.error_code || '',
     fmtTok(token) + ' tok',
     credit,
     cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens) === '—' ? '' : '命中 ' + cacheRateText(e && e.cache_hit_tokens, e && e.cache_miss_tokens),
@@ -1227,6 +1355,7 @@ $('importFile').onchange = async () => {
 /* ── 顶部动作 ─────────────────────────────────────────────────────── */
 $('btnAdd').onclick = openAdd;
 $('btnRefresh').onclick = async () => {
+  if (view === 'flight') return loadFlight(true);
   const b = $('btnRefresh');
   b.disabled = true; b.textContent = '刷新中…';
   try {
@@ -1315,11 +1444,228 @@ if ($('repairTable')) $('repairTable').addEventListener('click', async (ev) => {
   } catch (e) { toast('删除失败：' + e.message, 'err'); btn.disabled = false; }
 });
 
+/* ── 令牌（多 API Key）─────────────────────────────────────────────
+   形态参考 one-api / new-api：每把 key 独立启停、过期、积分配额与用量统计。
+   安全约定：列表只显示打码值；完整 key 只在「创建成功」的响应里出现一次，
+   前端必须当场提示复制（关掉就再也拿不到）。 */
+async function loadTokens() {
+  const note = $('tokCount');
+  try {
+    const d = await api('tokens');
+    tokAll = d.tokens || [];
+    renderTokens(tokAll, d.disabled === true);
+    if (note) note.textContent = tokenCountText();
+  } catch (e) {
+    if (note) note.textContent = '读取失败：' + e.message;
+  }
+}
+
+function tokenCountText() {
+  const shown = filteredTokens().length;
+  if (!tokAll.length) return '0 把令牌';
+  return shown === tokAll.length ? tokAll.length + ' 把令牌' : shown + ' / ' + tokAll.length + ' 把令牌';
+}
+
+function tokStateKey(t) {
+  if (!t.enabled) return 'disabled';
+  if (t.expired) return 'expired';
+  if (t.quota_exceeded) return 'quota';
+  return 'ok';
+}
+
+function filteredTokens() {
+  const q = (tokFilter.q || '').trim().toLowerCase();
+  let list = tokAll.filter(t => {
+    if (tokFilter.state && tokStateKey(t) !== tokFilter.state) return false;
+    if (!q) return true;
+    const hay = [(t.name || ''), (t.note || ''), (t.key || ''), (t.allowed_models || []).join(',')]
+      .join(' ').toLowerCase();
+    return hay.indexOf(q) >= 0;
+  });
+  const by = tokFilter.sort;
+  list = list.slice();
+  if (by === 'name') list.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-Hans-CN'));
+  else if (by === 'used') list.sort((a, b) => Number(b.used_credits || 0) - Number(a.used_credits || 0));
+  else if (by === 'requests') list.sort((a, b) => Number(b.used_requests || 0) - Number(a.used_requests || 0));
+  else list.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  return list;
+}
+
+function tokStatus(t) {
+  if (!t.enabled) return '<span class="tag bad">已禁用</span>';
+  if (t.expired) return '<span class="tag bad">已过期</span>';
+  if (t.quota_exceeded) return '<span class="tag bad">配额用尽</span>';
+  return '<span class="tag ok">可用</span>';
+}
+
+function tokLimitCell(t) {
+  const rpm = t.rpm ? t.rpm + ' 次/分' : 'RPM 不限';
+  return '<span class="note">' + esc(rpm) + ' · 在途 ' + flightCell(t, t.max_concurrency) + '</span>';
+}
+
+function tokQuotaCell(t) {
+  const used = Number(t.used_credits || 0);
+  if (!t.quota_credits) return used.toFixed(2) + ' / 不限';
+  const pct = Math.min(100, Math.round((used / t.quota_credits) * 100));
+  return used.toFixed(2) + ' / ' + t.quota_credits + '（' + pct + '%）' +
+    '<div class="ifbar" style="margin-top:4px"><i style="width:' + pct + '%;background:' + (pct >= 90 ? 'var(--warn)' : 'var(--accent)') + '"></i></div>';
+}
+
+function renderTokens(list, disabled) {
+  const tb = $('tokBody');
+  if (!tb) return;
+  if (disabled) {
+    tb.innerHTML = '<tr><td colspan="8"><div class="empty"><div class="big">未启用令牌管理</div>后端没有加载令牌库（data/tokens.json）</div></td></tr>';
+    return;
+  }
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="8"><div class="empty"><div class="big">还没有令牌</div>用上面的表单创建一把，客户端就能用独立的 key 接入</div></td></tr>';
+    return;
+  }
+  const rows = filteredTokens();
+  if (!rows.length) {
+    tb.innerHTML = '<tr><td colspan="8"><div class="empty"><div class="big">没有匹配的令牌</div>换个搜索词，或把状态筛选切回「全部状态」</div></td></tr>';
+    const note = $('tokCount'); if (note) note.textContent = tokenCountText();
+    return;
+  }
+  tb.innerHTML = rows.map(t =>
+    '<tr>' +
+    '<td class="tok-name">' + esc(t.name || '—') + (t.note ? '<div class="note" style="margin-top:2px">' + esc(t.note) + '</div>' : '') +
+      (t.allowed_models && t.allowed_models.length ? '<div class="note" style="margin-top:2px">仅 ' + esc(t.allowed_models.join(', ')) + '</div>' : '') + '</td>' +
+    '<td><code class="tok-key" title="完整密钥仅在创建时显示一次">' + esc(t.key) + '</code></td>' +
+    '<td>' + tokStatus(t) + '</td>' +
+    '<td class="num">' + tokQuotaCell(t) + '</td>' +
+    '<td class="num">' + (t.used_requests || 0) + '</td>' +
+    '<td>' + tokLimitCell(t) + '</td>' +
+    '<td>' + (t.expires_at ? esc(t.expires_at.slice(0, 10)) : '—') + '</td>' +
+    '<td class="tok-actions">' +
+      '<button class="xs" data-tok="toggle" data-id="' + esc(t.id) + '">' + (t.enabled ? '禁用' : '启用') + '</button> ' +
+      '<button class="xs" data-tok="reset" data-id="' + esc(t.id) + '">重置用量</button> ' +
+      '<button class="xs" data-tok="limits" data-id="' + esc(t.id) + '" data-cur="' + (t.rpm || 0) + '/' + (t.max_concurrency || 0) + '">限流</button> ' +
+      '<button class="xs" data-tok="del" data-id="' + esc(t.id) + '">删除</button>' +
+    '</td></tr>').join('');
+  const note = $('tokCount'); if (note) note.textContent = tokenCountText();
+}
+
+if ($('btnTokAdvanced')) $('btnTokAdvanced').onclick = () => {
+  const row = $('tokAdvancedRow');
+  if (!row) return;
+  row.hidden = !row.hidden;
+  $('btnTokAdvanced').textContent = row.hidden ? '高级选项 ▾' : '高级选项 ▴';
+};
+
+['tokSearch', 'tokState', 'tokSort'].forEach(id => {
+  const el = $(id);
+  if (!el) return;
+  const ev = id === 'tokSearch' ? 'input' : 'change';
+  el.addEventListener(ev, () => {
+    tokFilter.q = ($('tokSearch') || {}).value || '';
+    tokFilter.state = ($('tokState') || {}).value || '';
+    tokFilter.sort = ($('tokSort') || {}).value || 'created';
+    if (tokAll.length) renderTokens(tokAll, false);
+    else { const n = $('tokCount'); if (n) n.textContent = '0 把令牌'; }
+  });
+});
+
+if ($('btnTokCopyAll')) $('btnTokCopyAll').onclick = async () => {
+  const rows = filteredTokens();
+  if (!rows.length) { toast('没有可复制的令牌', 'warn'); return; }
+  const text = rows.map(t => (t.name || t.id) + '\t' + (t.key || '') + '\t' + (t.enabled ? '可用' : '已禁用')).join('\n');
+  try { await navigator.clipboard.writeText(text); toast('已复制 ' + rows.length + ' 条（打码清单）', 'ok'); }
+  catch { toast('复制失败，请检查浏览器权限', 'err'); }
+};
+
+if ($('btnTokCreate')) $('btnTokCreate').onclick = async () => {
+  const name = ($('tokName').value || '').trim();
+  if (!name) { toast('请先填写令牌名称', 'warn'); $('tokName').focus(); return; }
+  if (tokAll.some(t => (t.name || '') === name)) {
+    toast('已有同名令牌：' + name, 'warn');
+    return;
+  }
+  const quota = Number($('tokQuota').value || 0);
+  const rpm = Number($('tokRpm').value || 0);
+  const conc = Number($('tokConc').value || 0);
+  if (!Number.isFinite(quota) || quota < 0) { toast('配额必须是非负数字', 'err'); return; }
+  if (!Number.isFinite(rpm) || rpm < 0) { toast('RPM 必须是非负整数', 'err'); return; }
+  if (!Number.isFinite(conc) || conc < 0) { toast('并发必须是非负整数', 'err'); return; }
+  const models = ($('tokModels').value || '').split(',').map(s => s.trim()).filter(Boolean);
+  const body = {
+    name,
+    quota_credits: quota,
+    expires_at: ($('tokExpires').value || '').trim(),
+    allowed_models: models,
+    note: ($('tokNote').value || '').trim(),
+    rpm: Math.floor(rpm),
+    max_concurrency: Math.floor(conc),
+  };
+  const b = $('btnTokCreate'); b.disabled = true;
+  try {
+    const d = await api('tokens', { method: 'POST', body: JSON.stringify(body) });
+    const k = d.token && d.token.key;
+    const box = $('tokNewKey');
+    if (box) {
+      box.hidden = false;
+      box.innerHTML = '<div class="note">完整密钥只显示这一次，请立刻复制：</div>' +
+        '<div class="inline" style="margin-top:6px"><input id="tokNewKeyVal" readonly value="' + esc(k) + '" style="flex:1" />' +
+        '<button class="xs" id="btnTokCopy">复制</button></div>';
+      const cp = $('btnTokCopy');
+      if (cp) cp.onclick = async () => {
+        try { await navigator.clipboard.writeText(k); toast('已复制', 'ok'); }
+        catch { $('tokNewKeyVal').select(); toast('请手动复制（Ctrl+C）', 'warn'); }
+      };
+    }
+    ['tokName', 'tokQuota', 'tokExpires', 'tokModels', 'tokRpm', 'tokConc', 'tokNote'].forEach(id => { const el = $(id); if (el) el.value = ''; });
+    toast('令牌已创建', 'ok');
+    loadTokens();
+  } catch (e) { toast(e.message, 'err'); }
+  finally { b.disabled = false; }
+};
+
+if ($('btnTokReload')) $('btnTokReload').onclick = () => loadTokens();
+
+if ($('tokBody')) $('tokBody').addEventListener('click', async ev => {
+  const b = ev.target.closest('button[data-tok]');
+  if (!b) return;
+  const id = b.dataset.id, act = b.dataset.tok;
+  const tok = tokAll.find(t => t.id === id);
+  const tokLabel = tok ? (tok.name || tok.id) : id;
+  if (act === 'del' && !confirm('删除令牌「' + tokLabel + '」后，使用该 key 的客户端会立即失效。确认删除？')) return;
+  if (act === 'reset' && !confirm('把「' + tokLabel + '」的已用积分与请求数清零？\n（配额恢复到满额，用于新周期统计）')) return;
+  b.disabled = true;
+  try {
+    if (act === 'toggle') await api('tokens/' + encodeURIComponent(id) + '/toggle', { method: 'POST' });
+    else if (act === 'limits') {
+      // 单次输入「rpm/并发」而不是连弹两个 prompt：一次交互、可粘贴、易校验。
+      const cur = b.dataset.cur || '0/0';
+      const raw = prompt('设置「' + tokLabel + '」的限流\n格式：每分钟请求数/并发数（0 = 不限）\n示例：120/8', cur);
+      if (raw === null) return;
+      const parts = String(raw).split('/').map((x) => Number(String(x).trim() || 0));
+      if (parts.some((n) => !Number.isFinite(n) || n < 0)) {
+        toast('格式不对：示例 120/8（0 表示不限）', 'err');
+        b.disabled = false;
+        return;
+      }
+      const rpm = Math.floor(parts[0] || 0);
+      const conc = parts.length > 1 ? Math.floor(parts[1] || 0) : 0;
+      await api('tokens/' + encodeURIComponent(id) + '/limits', {
+        method: 'POST',
+        body: JSON.stringify({ rpm, max_concurrency: conc }),
+      });
+      toast('限流已更新：' + (rpm || '不限') + ' 次/分 · ' + (conc || '不限') + ' 并发', 'ok');
+    }
+    else if (act === 'reset') await api('tokens/' + encodeURIComponent(id) + '/reset', { method: 'POST' });
+    else if (act === 'del') await api('tokens/' + encodeURIComponent(id), { method: 'DELETE' });
+    loadTokens();
+  } catch (e) { toast(e.message, 'err'); b.disabled = false; }
+});
+
 /* ── 轮询 ─────────────────────────────────────────────────────────── */
 function refreshVisible() {
   if (view === 'accounts') loadOverview(true);
+  else if (view === 'flight') loadFlight();
   else if (view === 'logs') loadLogs();
   else if (view === 'taskscenter') reattachQueueView();
+  else if (view === 'tokens') loadTokens();
 }
 function start() {
   loadOverview(true);

@@ -233,6 +233,21 @@ type Config struct {
 	// ProactivePerHour 每小时主动插话上限（默认 6，0 = 不限）。
 	ProactivePerHour int `json:"proactive_per_hour"`
 
+	// FailAlertUser 生成失败时私聊告警的 QQ（0 = 不告警）。
+	// 失败不再往会话里发"网有点卡"式兜底——群里刷屏且掩盖原因，改成只告知主人。
+	FailAlertUser int64 `json:"fail_alert_user"`
+	// FailAlertCooldownSeconds 同一类失败的告警冷却（默认 60，0 = 每次都告警）。
+	FailAlertCooldownSeconds int `json:"fail_alert_cooldown_seconds"`
+
+	// ScoreLogFile 判分读取的日志（bot 工作目录下的 qqbot.log）。
+	ScoreLogFile string `json:"score_log_file"`
+	// ScoreOutput 评分结果 JSONL（只追加，按 hash 去重）。
+	ScoreOutput string `json:"score_output"`
+	// ScoreBatch 单次判分条数上限（每条一次模型调用，别开太大）。
+	ScoreBatch int `json:"score_batch"`
+	// ScoreDailyHour 每天几点自动判分（0-23；负数 = 关闭）。
+	ScoreDailyHour int `json:"score_daily_hour"`
+
 	// ArchiveEnabled 聊天记录归档开关：定时拉 OneBot 历史存 JSONL。
 	// NapCat 只留滚动窗口（实测群 1169 条 / 约 8 天），不归档就永久丢。
 	ArchiveEnabled bool `json:"archive_enabled"`
@@ -470,6 +485,22 @@ func (c *Config) normalize() {
 	}
 	if c.BotPatterns == nil {
 		c.BotPatterns = []string{"bot", "机器人", "助手", "gpt", "ai"}
+	}
+	// 告警冷却默认 60s：失败往往是同一波上游故障，连发十几条告警等于换个地方刷屏。
+	if c.FailAlertCooldownSeconds <= 0 {
+		c.FailAlertCooldownSeconds = 60
+	}
+	if c.ScoreLogFile == "" {
+		c.ScoreLogFile = "qqbot.log"
+	}
+	if c.ScoreOutput == "" {
+		c.ScoreOutput = "data/reply-scores.jsonl"
+	}
+	if c.ScoreBatch <= 0 {
+		c.ScoreBatch = 20
+	}
+	if c.ScoreDailyHour == 0 {
+		c.ScoreDailyHour = -1 // 0 点易与自省/签到撞车，默认不开，显式配 0 才跑
 	}
 	if c.ActivationWindowSeconds <= 0 {
 		c.ActivationWindowSeconds = 300

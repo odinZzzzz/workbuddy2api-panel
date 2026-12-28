@@ -28,6 +28,10 @@ import (
 // modelDenyTTL 黑名单条目有效期。
 const modelDenyTTL = time.Hour
 
+// modelOfflineTTL 模型「暂时离线」（11166）的避让时长：比权限黑名单短，
+// 到期自动复核；模型侧恢复后无需人工处理。
+const modelOfflineTTL = 5 * time.Minute
+
 type modelDenyList struct {
 	mu    sync.Mutex
 	until map[string]time.Time
@@ -66,13 +70,14 @@ func (d *modelDenyList) load() {
 	now := time.Now()
 	for k, until := range saved {
 		if now.Before(until) {
-			d.until[modelDenyKey(k)] = until
+			// 旧版键是裸模型名（无域名）：按历史语义归入 cn。
+			d.until[modelDenyKey("", k)] = until
 		}
 	}
 }
 
-// save 原子落盘（temp + rename）：进程在写一半时被杀也不会留下半截 JSON。
-func (d *modelDenyList) save() {
+// saveLocked 持锁序列化并原子落盘，避免并发拒绝同时写 map / 同一个临时文件。
+func (d *modelDenyList) saveLocked() {
 	if d.path == "" {
 		return
 	}
@@ -93,32 +98,47 @@ func (d *modelDenyList) save() {
 	}
 }
 
-// key 归一化模型名：去掉 cn:/global: 前缀，统一小写。
+// modelDenyKey 归一化为「realm:model」键（统一小写）。
 //
-// 拉黑按「裸模型名」记：同一个模型在 cn / global 两个域的权限通常一致，
-// 真不一致时也只是多拒一次（下次请求会再拉到同一条错误），比漏放行安全。
-func modelDenyKey(model string) string {
+// 必须按域隔离：CN 与 Global 的账号体系、模型目录与权限互相独立，
+// 实测同一个模型名在一边被拒（11158）不代表另一边也不可用。
+// realm 为空时从 model 自带的 cn:/global: 前缀解析；auto: 由 modelPlan 分域判断。
+func modelDenyKey(realm, model string) string {
 	m := strings.TrimSpace(strings.ToLower(model))
-	m = strings.TrimPrefix(m, "cn:")
-	m = strings.TrimPrefix(m, "global:")
-	return m
+	r := strings.ToLower(strings.TrimSpace(realm))
+	if i := strings.IndexByte(m, ':'); i > 0 {
+		switch p := m[:i]; p {
+		case "cn", "global":
+			if r == "" {
+				r = p
+			}
+			m = m[i+1:]
+		}
+	}
+	if m == "" {
+		return ""
+	}
+	if r == "" {
+		r = "cn"
+	}
+	return r + ":" + m
 }
 
-// Deny 拉黑一个模型（含过期时间）。
-func (d *modelDenyList) Deny(model string) {
-	k := modelDenyKey(model)
+// Deny 拉黑一个模型（按域隔离，含过期时间）。
+func (d *modelDenyList) Deny(realm, model string) {
+	k := modelDenyKey(realm, model)
 	if k == "" {
 		return
 	}
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.until[k] = time.Now().Add(d.ttl)
-	d.mu.Unlock()
-	d.save()
+	d.saveLocked()
 }
 
-// Denied 该模型是否处于拉黑期。
-func (d *modelDenyList) Denied(model string) bool {
-	k := modelDenyKey(model)
+// Denied 该模型在指定域是否处于拉黑期。
+func (d *modelDenyList) Denied(realm, model string) bool {
+	k := modelDenyKey(realm, model)
 	if k == "" {
 		return false
 	}
