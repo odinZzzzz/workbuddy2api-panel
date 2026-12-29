@@ -3,6 +3,7 @@ package reqlog
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -93,11 +94,17 @@ func TestReadArchiveOrdersByEventTimeNotFileMtime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != n {
-		t.Fatalf("归档文件数 = %d, want %d", len(entries), n)
+	archives := make([]os.DirEntry, 0, len(entries))
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "requests-") {
+			archives = append(archives, e)
+		}
+	}
+	if len(archives) != n {
+		t.Fatalf("归档文件数 = %d, want %d", len(archives), n)
 	}
 	stamp := time.Unix(1700000000, 0)
-	for i, e := range entries {
+	for i, e := range archives {
 		ts := stamp.Add(time.Duration(i) * time.Second)
 		if err := os.Chtimes(filepath.Join(dir, e.Name()), ts, ts); err != nil {
 			t.Fatal(err)

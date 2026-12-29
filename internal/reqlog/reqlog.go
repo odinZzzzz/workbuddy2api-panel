@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,6 +29,23 @@ const (
 	defaultQueue    = 1024
 	defaultReadMax  = 1000
 	archiveFileGlob = "requests-*.jsonl"
+
+	// 请求速率窗口：短窗口回答"现在多少 QPS"，60 秒窗口平滑抖动。
+	qpsShortSeconds = 10
+	qpsLongSeconds  = 60
+
+	// 分钟时序：内存与落盘保留 24 小时，Snapshot 只返回最近 60 分钟，
+	// 避免面板每 5 秒轮询时把整天的点都塞进响应。
+	seriesRetentionMinutes = 24 * 60
+	seriesSnapshotMinutes  = 60
+	seriesVersion          = 1
+	seriesFileName         = "request-series.json"
+)
+
+// 分钟时序的对外查询窗口：默认 60 分钟，最多 24 小时（与内存/落盘保留一致）。
+const (
+	SeriesDefaultMinutes = seriesSnapshotMinutes
+	SeriesMaxMinutes     = seriesRetentionMinutes
 )
 
 // NewRequestID 生成不含用户信息的本地请求 ID。
@@ -132,8 +150,50 @@ type Snapshot struct {
 	SuccessRate     float64       `json:"success_rate"`
 	HTTPSuccessRate float64       `json:"http_success_rate"`
 	AvgDurationMs   float64       `json:"avg_duration_ms"`
-	Recent          []Event       `json:"recent"`
-	Archive         ArchiveStats  `json:"archive"`
+	// QPS 是最近 10 秒完成请求数 / 10；QPS1m 是最近 60 秒 / 60。
+	// 完成时间取 Event.Time（Record 未填时补当前时间），空闲窗口自然回落到 0。
+	QPS     float64 `json:"qps"`
+	QPS1m   float64 `json:"qps_1m"`
+	QPSPeak float64 `json:"qps_peak"` // 进程启动以来任一整秒的最大完成数
+	// Series 为最近 60 分钟的分钟级聚合（升序；当前分钟可能是部分数据）。
+	Series  []SeriesPoint `json:"series"`
+	Recent  []Event       `json:"recent"`
+	Archive ArchiveStats  `json:"archive"`
+}
+
+// SeriesPoint 一个分钟级的请求/延迟/错误率聚合点。
+type SeriesPoint struct {
+	T             string  `json:"t"` // 本地时间 2006-01-02T15:04
+	Requests      int64   `json:"requests"`
+	Errors        int64   `json:"errors"`
+	ErrorRate     float64 `json:"error_rate"` // 失败请求占比（0-100）
+	AvgDurationMs float64 `json:"avg_duration_ms"`
+	MaxDurationMs int64   `json:"max_duration_ms,omitempty"`
+}
+
+type qpsBucket struct {
+	sec   int64
+	count int64
+}
+
+type seriesAcc struct {
+	requests      int64
+	errors        int64
+	durationSumMs int64
+	maxDurationMs int64
+}
+
+type seriesDiskPoint struct {
+	Minute        int64 `json:"minute"` // Unix 分钟
+	Requests      int64 `json:"requests"`
+	Errors        int64 `json:"errors"`
+	DurationSumMs int64 `json:"duration_sum_ms"`
+	MaxDurationMs int64 `json:"max_duration_ms,omitempty"`
+}
+
+type seriesFile struct {
+	Version int               `json:"version"`
+	Points  []seriesDiskPoint `json:"points"`
 }
 
 // Recorder 并发安全的有界请求指标与归档记录器。
@@ -151,6 +211,15 @@ type Recorder struct {
 	durationSum  int64
 	recent       []Event
 	archive      *archiveWriter
+
+	now        func() time.Time
+	qpsSec     [qpsLongSeconds]qpsBucket
+	qpsPeakSec int64
+	series     map[int64]*seriesAcc
+	// lastSeriesMinute 是已见过的最大分钟；换到新分钟时触发一次落盘与过期清理。
+	lastSeriesMinute int64
+	seriesPath       string
+	persistMu        sync.Mutex
 }
 
 // New 创建记录器；Dir 为空或 Enabled=false 时只启用内存指标。
@@ -161,8 +230,17 @@ func New(cfg Config) *Recorder {
 	if cfg.QueueSize <= 0 {
 		cfg.QueueSize = defaultQueue
 	}
-	r := &Recorder{started: time.Now(), recent: make([]Event, 0, recentLimit)}
+	r := &Recorder{
+		started: time.Now(),
+		now:     time.Now,
+		recent:  make([]Event, 0, recentLimit),
+		series:  make(map[int64]*seriesAcc),
+	}
 	r.archive = newArchiveWriter(cfg)
+	if cfg.Enabled && strings.TrimSpace(cfg.Dir) != "" {
+		r.seriesPath = filepath.Join(cfg.Dir, seriesFileName)
+		r.loadSeries()
+	}
 	return r
 }
 
@@ -183,7 +261,7 @@ func (r *Recorder) Record(e Event) {
 		return
 	}
 	if e.Time.IsZero() {
-		e.Time = time.Now()
+		e.Time = r.nowTime()
 	}
 	if e.Outcome == "" {
 		if e.Status == 200 && e.OK {
@@ -208,9 +286,13 @@ func (r *Recorder) Record(e Event) {
 	if len(r.recent) > recentLimit {
 		r.recent = r.recent[:recentLimit]
 	}
+	persistDue := r.observeMetricsLocked(e)
 	r.mu.Unlock()
 	if r.archive != nil {
 		r.archive.enqueue(e)
+	}
+	if persistDue {
+		r.persistSeries()
 	}
 }
 
@@ -220,6 +302,18 @@ func (r *Recorder) Snapshot() Snapshot {
 		return Snapshot{}
 	}
 	r.mu.Lock()
+	now := r.nowTime()
+	nowUnix := now.Unix()
+	var shortCount, longCount int64
+	for _, b := range r.qpsSec {
+		if b.count == 0 || b.sec > nowUnix || b.sec <= nowUnix-qpsLongSeconds {
+			continue
+		}
+		longCount += b.count
+		if b.sec > nowUnix-qpsShortSeconds {
+			shortCount += b.count
+		}
+	}
 	s := Snapshot{
 		StartedAt:    r.started,
 		Completed:    r.completed,
@@ -229,6 +323,10 @@ func (r *Recorder) Snapshot() Snapshot {
 		GlobalKey:    r.globalKey,
 		Inference:    r.inference,
 		Succeeded:    r.succeeded,
+		QPS:          round2(float64(shortCount) / qpsShortSeconds),
+		QPS1m:        round2(float64(longCount) / qpsLongSeconds),
+		QPSPeak:      float64(r.qpsPeakSec),
+		Series:       r.seriesPointsLocked(now.Unix()/60, seriesSnapshotMinutes),
 		Recent:       append([]Event(nil), r.recent...),
 	}
 	if r.completed > 0 {
@@ -254,7 +352,11 @@ func (r *Recorder) ReadArchive(limit int, filter Filter) ([]Event, error) {
 
 // Close 刷盘并停止后台归档。
 func (r *Recorder) Close() {
-	if r == nil || r.archive == nil {
+	if r == nil {
+		return
+	}
+	r.persistSeries()
+	if r.archive == nil {
 		return
 	}
 	r.archive.close()
@@ -262,6 +364,201 @@ func (r *Recorder) Close() {
 
 func round1(v float64) float64 {
 	return float64(int(v*10+0.5)) / 10
+}
+
+func round2(v float64) float64 {
+	return float64(int(v*100+0.5)) / 100
+}
+
+// observeMetricsLocked 更新 QPS 整秒桶与分钟聚合；返回 true 表示换到了新分钟，
+// 调用方应在释放锁后落盘一次（磁盘 IO 不放在请求路径的互斥区里）。
+func (r *Recorder) observeMetricsLocked(e Event) bool {
+	sec := e.Time.Unix()
+	idx := int(sec % qpsLongSeconds)
+	if idx < 0 {
+		idx += qpsLongSeconds
+	}
+	b := &r.qpsSec[idx]
+	if b.sec != sec {
+		b.sec = sec
+		b.count = 0
+	}
+	b.count++
+	if b.count > r.qpsPeakSec {
+		r.qpsPeakSec = b.count
+	}
+
+	minute := sec / 60
+	if minute < 0 {
+		minute = 0
+	}
+	acc := r.series[minute]
+	if acc == nil {
+		acc = &seriesAcc{}
+		r.series[minute] = acc
+	}
+	acc.requests++
+	if !e.OK {
+		acc.errors++
+	}
+	acc.durationSumMs += e.DurationMs
+	if e.DurationMs > acc.maxDurationMs {
+		acc.maxDurationMs = e.DurationMs
+	}
+
+	if minute <= r.lastSeriesMinute {
+		return false
+	}
+	// 首次有新事件以及每次跨到新分钟都落盘一次：最多一分钟一次小文件写入，
+	// 进程被强杀时只可能丢当前分钟尚未触发的尾部样本。
+	persistDue := true
+	r.lastSeriesMinute = minute
+	cutoff := minute - seriesRetentionMinutes + 1
+	for m := range r.series {
+		if m < cutoff {
+			delete(r.series, m)
+		}
+	}
+	return persistDue
+}
+
+// seriesPointsLocked 返回最近 limit 分钟内有点的分钟（升序）；当前分钟也包含。
+func (r *Recorder) seriesPointsLocked(nowMinute int64, limit int) []SeriesPoint {
+	if limit <= 0 {
+		return []SeriesPoint{}
+	}
+	if limit > seriesRetentionMinutes {
+		limit = seriesRetentionMinutes
+	}
+	start := nowMinute - int64(limit) + 1
+	type item struct {
+		minute int64
+		acc    *seriesAcc
+	}
+	items := make([]item, 0, limit)
+	for m, acc := range r.series {
+		if m < start || m > nowMinute {
+			continue
+		}
+		items = append(items, item{minute: m, acc: acc})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].minute < items[j].minute })
+	out := make([]SeriesPoint, 0, len(items))
+	for _, it := range items {
+		out = append(out, seriesPoint(it.minute, it.acc))
+	}
+	return out
+}
+
+func seriesPoint(minute int64, acc *seriesAcc) SeriesPoint {
+	p := SeriesPoint{
+		T:             time.Unix(minute*60, 0).In(time.Local).Format("2006-01-02T15:04"),
+		Requests:      acc.requests,
+		Errors:        acc.errors,
+		MaxDurationMs: acc.maxDurationMs,
+	}
+	if acc.requests > 0 {
+		p.ErrorRate = round1(float64(acc.errors) / float64(acc.requests) * 100)
+		p.AvgDurationMs = round1(float64(acc.durationSumMs) / float64(acc.requests))
+	}
+	return p
+}
+
+func (r *Recorder) nowTime() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+func (r *Recorder) loadSeries() {
+	if r.seriesPath == "" {
+		return
+	}
+	raw, err := os.ReadFile(r.seriesPath)
+	if err != nil {
+		return // 首次启动没有文件是正常情况
+	}
+	var f seriesFile
+	if err := json.Unmarshal(raw, &f); err != nil {
+		log.Printf("[reqlog] 时序文件损坏，忽略: %v", err)
+		return
+	}
+	nowMinute := r.nowTime().Unix() / 60
+	cutoff := nowMinute - seriesRetentionMinutes + 1
+	for _, p := range f.Points {
+		if p.Minute < cutoff || p.Requests <= 0 {
+			continue
+		}
+		r.series[p.Minute] = &seriesAcc{
+			requests:      p.Requests,
+			errors:        p.Errors,
+			durationSumMs: p.DurationSumMs,
+			maxDurationMs: p.MaxDurationMs,
+		}
+		if p.Minute > r.lastSeriesMinute {
+			r.lastSeriesMinute = p.Minute
+		}
+	}
+}
+
+// persistSeries 原子写入近 24 小时的分钟时序。调用方不得持有 r.mu。
+func (r *Recorder) persistSeries() {
+	if r == nil || r.seriesPath == "" {
+		return
+	}
+	r.persistMu.Lock()
+	defer r.persistMu.Unlock()
+
+	nowMinute := r.nowTime().Unix() / 60
+	cutoff := nowMinute - seriesRetentionMinutes + 1
+	r.mu.Lock()
+	points := make([]seriesDiskPoint, 0, len(r.series))
+	for m, acc := range r.series {
+		if m < cutoff {
+			continue
+		}
+		points = append(points, seriesDiskPoint{
+			Minute:        m,
+			Requests:      acc.requests,
+			Errors:        acc.errors,
+			DurationSumMs: acc.durationSumMs,
+			MaxDurationMs: acc.maxDurationMs,
+		})
+	}
+	r.mu.Unlock()
+	sort.Slice(points, func(i, j int) bool { return points[i].Minute < points[j].Minute })
+	raw, err := json.Marshal(seriesFile{Version: seriesVersion, Points: points})
+	if err != nil {
+		log.Printf("[reqlog] 序列化时序失败: %v", err)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(r.seriesPath), 0o700); err != nil {
+		log.Printf("[reqlog] 创建时序目录失败: %v", err)
+		return
+	}
+	tmp := r.seriesPath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		log.Printf("[reqlog] 写时序临时文件失败: %v", err)
+		return
+	}
+	if err := os.Rename(tmp, r.seriesPath); err != nil {
+		log.Printf("[reqlog] 替换时序文件失败: %v", err)
+	}
+}
+
+// Series 返回最近 minutes 分钟的分钟级聚合（升序，上限 24h）。
+// 不依赖 Snapshot 的固定 60 分钟窗口，供脚本/前端按需取更长曲线。
+func (r *Recorder) Series(minutes int) []SeriesPoint {
+	if r == nil {
+		return []SeriesPoint{}
+	}
+	if minutes <= 0 {
+		minutes = seriesSnapshotMinutes
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.seriesPointsLocked(r.nowTime().Unix()/60, minutes)
 }
 
 type archiveWriter struct {

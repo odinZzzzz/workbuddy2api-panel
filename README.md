@@ -328,7 +328,7 @@ curl -sN http://localhost:7863/v1/chat/completions \
 | **任务中心** | 全账号待办扫描 → 排队执行（账号内串行，账号间并发 1-3），进度实时更新，见[任务体系](#-成长任务一键完成1718) |
 | **模型与档位** | 实时查询上游倍率（含限时免费 / 夜间折扣的生效价与划线牌价）、默认思考档、支持档位、上下文与最大输出；支持关键词 / 域 / 能力 / 档位 / 价格条件查询 |
 | **配置** | 在线编辑 `config.json`：密钥、冷却、池参数、任务排程、上游与提示词、日志开关 |
-| **运行日志** | 请求记录表（时间 / 结果 / 模型 / 账号 / 来源 IP / UA / 耗时 / token / 积分 / 请求 ID，可按维度与时间范围筛选）+ 按「任务 / 对话 / 系统」分频道的运行日志 |
+| **运行日志** | 请求记录表（时间 / 结果 / 模型 / 账号 / 来源 IP / UA / 耗时 / token / 积分 / 请求 ID，可按维度与时间范围筛选）+ 按「任务 / 对话 / 系统」分频道的运行日志；摘要条实时显示当前 QPS 与峰值 |
 
 顶部另有「刷新」（向上游全量查余额并回写）与「添加账号」（浏览器内完成 OAuth）。
 
@@ -341,7 +341,7 @@ curl -sN http://localhost:7863/v1/chat/completions \
 
 | 分组 | 端点 |
 |---|---|
-| 只读 | `GET overview` · `usage`（`hours` 或 `from`/`to`）· `packages` · `models` · `model_probes` · `logs` · `request_metrics` · `request_logs` · `flight`（并发监控轻量快照）· `config` · `tasks/queue` · `school/vouchers` · `degrade/scopes` · `repair/memory` |
+| 只读 | `GET overview` · `usage`（`hours` 或 `from`/`to`）· `packages` · `models` · `model_probes` · `logs` · `request_metrics` · `request_series`（`minutes` 默认 60、上限 1440）· `request_logs` · `flight`（并发监控轻量快照）· `config` · `tasks/queue` · `school/vouchers` · `degrade/scopes` · `repair/memory` |
 | 账号运维 | `POST accounts/{uid}/checkin` · `balance` · `revive` · `disable` · `remove`；`POST checkin_all` · `travel_all` · `activity_all` · `keepalive_all` · `balance_all` |
 | 任务 | `GET accounts/{uid}/tasks`；`POST accounts/{uid}/tasks/accept` · `accept_all` · `claim` · `auto` · `auto_all`；`POST tasks/scan_all` · `tasks/run_queue` |
 | 添加账号 | `POST login/start` · `GET login/poll` · `GET login/regions` · `POST import/cockpit` |
@@ -357,6 +357,8 @@ curl -sN http://localhost:7863/v1/chat/completions \
 ## 请求级日志
 
 `/v1/chat/completions`、`/v1/messages` 和 `/v1/responses` 各按原入口记一次。`request_metrics.in_flight` 为接入数（含鉴权期间），`inference` 为已通过鉴权和模型准入的推理数；模型按请求模型分组，轮转不重复计数。子令牌占用按实际放行的各 API 统计，关闭限流仍计数；账号只在租约期内计数。峰值不落盘。
+
+`request_metrics` 另给出显式速率与分钟曲线：`qps` 是最近 10 秒完成请求数 / 10，`qps_1m` 是最近 60 秒 / 60，`qps_peak` 为启动以来单秒完成数峰值；`series` 是最近 60 分钟的分钟级聚合（本地时间 `t`、`requests`、`errors`、`error_rate`、`avg_duration_ms`、`max_duration_ms`，升序；当前分钟为部分数据）。`GET /panel/api/request_series?minutes=` 可查询更长窗口的同一时序（缺省 60、上限 1440 分钟）。归档开启时（默认开启）分钟聚合在首次写入与每次跨分钟时原子更新到 `request-logs/request-series.json`，保留 24 小时且重启自动恢复；归档关闭时只保留在内存中。磁盘时序同样只含计数与耗时，不含提示词、响应正文或调用来源。
 
 粘性号占满时先短等再借号，不改绑；普通轮转同样原子选号并占位。整个请求共用 500ms 等位预算，耗尽后仍满载返回 `429 pool_busy` 和 `Retry-After: 1`，不与令牌限流或上游超时混淆。参考 [misakano7545 的满载原因判定和分段观测](https://github.com/misakano7545/workbuddy2api-panel/tree/4ea2c1644a0938dd994af9d3f6b6001c4f4c001e)。
 

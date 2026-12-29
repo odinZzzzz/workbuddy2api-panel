@@ -99,9 +99,15 @@ func TestRequestMetricsNilAndWithRecorder(t *testing.T) {
 	if rec.Code != http.StatusNotImplemented {
 		t.Errorf("nil recorder 应 501，got %d", rec.Code)
 	}
+	rec = httptest.NewRecorder()
+	p.requestSeries(rec, httptest.NewRequest(http.MethodGet, "/panel/api/request_series", nil))
+	if rec.Code != http.StatusNotImplemented {
+		t.Errorf("requestSeries nil recorder 应 501，got %d", rec.Code)
+	}
 
 	rl := reqlog.New(reqlog.Config{Dir: t.TempDir(), Enabled: true, RetentionDays: 1, QueueSize: 16})
 	t.Cleanup(rl.Close)
+	rl.Record(reqlog.Event{OK: true, Status: 200, DurationMs: 12})
 	p2 := New(Config{Version: "test", RequestLog: rl})
 	rec2 := httptest.NewRecorder()
 	p2.requestMetrics(rec2, httptest.NewRequest(http.MethodGet, "/panel/api/request_metrics", nil))
@@ -114,6 +120,47 @@ func TestRequestMetricsNilAndWithRecorder(t *testing.T) {
 	}
 	if _, ok := m["completed"]; !ok {
 		t.Errorf("快照缺 completed: %v", m)
+	}
+	for _, k := range []string{"qps", "qps_1m", "qps_peak", "series"} {
+		if _, ok := m[k]; !ok {
+			t.Errorf("快照缺 %s: %v", k, m)
+		}
+	}
+	series, ok := m["series"].([]any)
+	if !ok || len(series) != 1 {
+		t.Errorf("series 应为 1 个分钟点: %T %v", m["series"], m["series"])
+	} else if p, ok := series[0].(map[string]any); !ok {
+		t.Errorf("series 点格式不对: %v", series[0])
+	} else {
+		for _, k := range []string{"t", "requests", "errors", "error_rate", "avg_duration_ms"} {
+			if _, ok := p[k]; !ok {
+				t.Errorf("series 点缺 %s: %v", k, p)
+			}
+		}
+	}
+
+	// request_series：默认 60 分钟；minutes 显式指定并在上限 1440 截断。
+	for _, tc := range []struct {
+		query string
+		want  float64
+	}{
+		{"", 60},
+		{"?minutes=120", 120},
+		{"?minutes=99999", 1440},
+		{"?minutes=abc", 60},
+	} {
+		rec3 := httptest.NewRecorder()
+		p2.requestSeries(rec3, httptest.NewRequest(http.MethodGet, "/panel/api/request_series"+tc.query, nil))
+		if rec3.Code != http.StatusOK {
+			t.Fatalf("requestSeries%s status=%d body=%s", tc.query, rec3.Code, rec3.Body.String())
+		}
+		body := decodeBody(t, rec3)
+		if body["minutes"] != tc.want {
+			t.Errorf("requestSeries%s minutes=%v want %v", tc.query, body["minutes"], tc.want)
+		}
+		if pts, ok := body["series"].([]any); !ok || len(pts) != 1 {
+			t.Errorf("requestSeries%s series=%v", tc.query, body["series"])
+		}
 	}
 }
 

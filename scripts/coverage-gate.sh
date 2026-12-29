@@ -25,7 +25,7 @@ THRESHOLDS=(
   "internal/server=70"
   "internal/scheduler=70"
   "internal/tokenstore=70"
-  "internal/reqlog=70"
+  "internal/reqlog=80"
   "internal/usage=80"
 )
 

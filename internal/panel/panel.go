@@ -204,6 +204,7 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("DELETE /panel/api/repair/memory", p.withAuth(p.repairMemoryRemoveHandler))
 	p.mux.HandleFunc("GET /panel/api/logs", p.withAuth(p.logsHandler))
 	p.mux.HandleFunc("GET /panel/api/request_metrics", p.withAuth(p.requestMetrics))
+	p.mux.HandleFunc("GET /panel/api/request_series", p.withAuth(p.requestSeries))
 	p.mux.HandleFunc("GET /panel/api/request_logs", p.withAuth(p.requestLogs))
 	p.mux.HandleFunc("GET /panel/api/request_logs/days", p.withAuth(p.requestLogsDays))
 	p.mux.HandleFunc("GET /panel/api/request_logs/download", p.withAuth(p.requestLogsDownload))
@@ -452,6 +453,27 @@ func (p *Panel) requestMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, p.cfg.RequestLog.Snapshot())
+}
+
+// requestSeries 返回分钟级请求/延迟/错误率时序（minutes 默认 60，上限 24h）。
+func (p *Panel) requestSeries(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.RequestLog == nil {
+		writeErr(w, http.StatusNotImplemented, "request logger not available")
+		return
+	}
+	minutes := reqlog.SeriesDefaultMinutes
+	if v := r.URL.Query().Get("minutes"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			minutes = n
+		}
+	}
+	if minutes > reqlog.SeriesMaxMinutes {
+		minutes = reqlog.SeriesMaxMinutes
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"minutes": minutes,
+		"series":  p.cfg.RequestLog.Series(minutes),
+	})
 }
 
 // requestLogs 从 JSONL 归档读取最近请求；limit 默认 200、最大 1000。
