@@ -362,6 +362,8 @@ curl -sN http://localhost:7863/v1/chat/completions \
 
 `request_metrics` 另给出显式速率与分钟曲线：`qps` 是最近 10 秒完成请求数 / 10，`qps_1m` 是最近 60 秒 / 60，`qps_peak` 为启动以来单秒完成数峰值；`series` 是最近 60 分钟的分钟级聚合（本地时间 `t`、`requests`、`errors`、`error_rate`、`avg_duration_ms`、`max_duration_ms`，升序；当前分钟为部分数据）。`GET /panel/api/request_series?minutes=` 可查询更长窗口的同一时序（缺省 60、上限 1440 分钟）。归档开启时（默认开启）分钟聚合在首次写入与每次跨分钟时原子更新到 `request-logs/request-series.json`，保留 24 小时且重启自动恢复；归档关闭时只保留在内存中。磁盘时序同样只含计数与耗时，不含提示词、响应正文或调用来源。
 
+恢复时会校验时序文件版本与 24 小时窗口：未知版本整份忽略；未来分钟、负耗时或 `errors > requests` 的脏点跳过，不写回后续快照，内存最多保留 1440 个分钟点。
+
 粘性号占满时先短等再借号，不改绑；普通轮转同样原子选号并占位。整个请求共用 500ms 等位预算，耗尽后仍满载返回 `429 pool_busy` 和 `Retry-After: 1`，不与令牌限流或上游超时混淆。参考 [misakano7545 的满载原因判定和分段观测](https://github.com/misakano7545/workbuddy2api-panel/tree/4ea2c1644a0938dd994af9d3f6b6001c4f4c001e)。
 
 请求记录 `timing`：首帧前的网关处理 `gateway_ms`（含 `slot_wait_ms`）和各次上游等待 `upstream_ms`（含 HTTP 发起至返回响应头或失败的 `headers_ms`）分开计。`generation_ms` 从首个有效 SSE 数据帧到读完或中断，含转发耗时；没有首帧则省略。旧归档没有分段时显示 `—`。输入达到 30 万 / 50 万 token 的提示按上游返回值展示，不截断请求。

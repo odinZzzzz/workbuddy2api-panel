@@ -233,6 +233,96 @@ func TestSeriesLoadCorruptFileIgnored(t *testing.T) {
 	}
 }
 
+func TestSeriesLoadRejectsInvalidPoints(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Now().Truncate(time.Minute)
+	nowMinute := base.Unix() / 60
+	points := []seriesDiskPoint{
+		{Minute: nowMinute, Requests: 2, Errors: 1, DurationSumMs: 500, MaxDurationMs: 400},
+		{Minute: nowMinute + 1, Requests: 1, DurationSumMs: 10},
+		{Minute: nowMinute - 1, Requests: 1, Errors: 2, DurationSumMs: 10},
+		{Minute: nowMinute - 2, Requests: 1, DurationSumMs: -1},
+		{Minute: nowMinute - 3, Requests: 1, DurationSumMs: 10, MaxDurationMs: -5},
+		{Minute: nowMinute - 1450, Requests: 1, DurationSumMs: 10},
+	}
+	raw, err := json.Marshal(seriesFile{Version: seriesVersion, Points: points})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, seriesFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := New(Config{Enabled: true, Dir: dir})
+	t.Cleanup(r.Close)
+	r.now = func() time.Time { return base }
+	got := r.Snapshot().Series
+	if len(got) != 1 || got[0].T != base.Format("2006-01-02T15:04") ||
+		got[0].Requests != 2 || got[0].Errors != 1 || got[0].AvgDurationMs != 250 {
+		t.Fatalf("恢复后应只剩 1 个合法点: %+v", got)
+	}
+	if len(r.series) != 1 || len(r.Snapshot().Series) != 1 {
+		t.Fatalf("脏点未过滤: inMemory=%d snapshot=%d", len(r.series), len(r.Snapshot().Series))
+	}
+
+	later := base.Add(time.Minute)
+	r.now = func() time.Time { return later }
+	r.Record(Event{OK: true, Status: 200, DurationMs: 10})
+	raw, err = os.ReadFile(filepath.Join(dir, seriesFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk seriesFile
+	if err := json.Unmarshal(raw, &onDisk); err != nil {
+		t.Fatal(err)
+	}
+	if len(onDisk.Points) != 2 || onDisk.Points[0].Minute != nowMinute || onDisk.Points[1].Minute != nowMinute+1 {
+		t.Fatalf("脏点不应被写回: %+v", onDisk.Points)
+	}
+}
+
+func TestSeriesLoadUnknownVersionRejected(t *testing.T) {
+	dir := t.TempDir()
+	write := seriesFile{Version: seriesVersion + 1, Points: []seriesDiskPoint{{Minute: time.Now().Unix() / 60, Requests: 1, DurationSumMs: 1}}}
+	raw, err := json.Marshal(write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, seriesFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := New(Config{Enabled: true, Dir: dir})
+	t.Cleanup(r.Close)
+	if len(r.series) != 0 || len(r.Snapshot().Series) != 0 {
+		t.Fatalf("未知版本不应载入: %+v", r.series)
+	}
+}
+
+func TestSeriesLoadCapsMemoryToRetentionWindow(t *testing.T) {
+	dir := t.TempDir()
+	nowMinute := time.Now().Unix() / 60
+	points := make([]seriesDiskPoint, 2000)
+	for i := range points {
+		points[i] = seriesDiskPoint{Minute: nowMinute - int64(i), Requests: 1, DurationSumMs: 1}
+	}
+	raw, err := json.Marshal(seriesFile{Version: seriesVersion, Points: points})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, seriesFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r := New(Config{Enabled: true, Dir: dir})
+	t.Cleanup(r.Close)
+	if len(r.series) != seriesRetentionMinutes {
+		t.Fatalf("内存点数=%d，want %d", len(r.series), seriesRetentionMinutes)
+	}
+	for m := range r.series {
+		if m < nowMinute-seriesRetentionMinutes+1 || m > nowMinute {
+			t.Fatalf("越界分钟被保留: %d (now=%d)", m, nowMinute)
+		}
+	}
+}
+
 func TestMetricsConcurrentAccess(t *testing.T) {
 	r := New(Config{Enabled: true, Dir: t.TempDir()})
 	t.Cleanup(r.Close)

@@ -485,10 +485,17 @@ func (r *Recorder) loadSeries() {
 		log.Printf("[reqlog] 时序文件损坏，忽略: %v", err)
 		return
 	}
+	if f.Version != seriesVersion {
+		log.Printf("[reqlog] 时序文件版本不支持，忽略: %d", f.Version)
+		return
+	}
 	nowMinute := r.nowTime().Unix() / 60
 	cutoff := nowMinute - seriesRetentionMinutes + 1
 	for _, p := range f.Points {
-		if p.Minute < cutoff || p.Requests <= 0 {
+		// 恢复也要守住当前版本的边界：过期/未来分钟、负数耗时、错误数超过请求数都视为脏点。
+		if p.Minute < cutoff || p.Minute > nowMinute ||
+			p.Requests <= 0 || p.Errors < 0 || p.Errors > p.Requests ||
+			p.DurationSumMs < 0 || p.MaxDurationMs < 0 {
 			continue
 		}
 		r.series[p.Minute] = &seriesAcc{
