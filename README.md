@@ -356,6 +356,8 @@ curl -sN http://localhost:7863/v1/chat/completions \
 
 ## 请求级日志
 
+请求明细与 JSONL 归档中的 `time` 是**开始时间**，筛选和按天归档也使用这个时间。QPS、单秒峰值和分钟时序按**完成时间**（网关调用 `Record` 时）统计。例如 23:59 开始、次日 00:01 才结束的请求，明细在前一天，完成量和耗时计入次日 00:01。升级前已保存的分钟数据不重算。
+
 `/v1/chat/completions`、`/v1/messages` 和 `/v1/responses` 各按原入口记一次。`request_metrics.in_flight` 为接入数（含鉴权期间），`inference` 为已通过鉴权和模型准入的推理数；模型按请求模型分组，轮转不重复计数。子令牌占用按实际放行的各 API 统计，关闭限流仍计数；账号只在租约期内计数。峰值不落盘。
 
 `request_metrics` 另给出显式速率与分钟曲线：`qps` 是最近 10 秒完成请求数 / 10，`qps_1m` 是最近 60 秒 / 60，`qps_peak` 为启动以来单秒完成数峰值；`series` 是最近 60 分钟的分钟级聚合（本地时间 `t`、`requests`、`errors`、`error_rate`、`avg_duration_ms`、`max_duration_ms`，升序；当前分钟为部分数据）。`GET /panel/api/request_series?minutes=` 可查询更长窗口的同一时序（缺省 60、上限 1440 分钟）。归档开启时（默认开启）分钟聚合在首次写入与每次跨分钟时原子更新到 `request-logs/request-series.json`，保留 24 小时且重启自动恢复；归档关闭时只保留在内存中。磁盘时序同样只含计数与耗时，不含提示词、响应正文或调用来源。

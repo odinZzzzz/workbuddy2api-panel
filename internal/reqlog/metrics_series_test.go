@@ -45,9 +45,77 @@ func TestQPSWindowsAndPeak(t *testing.T) {
 	}
 }
 
+// 同秒完成、乱序开始：跨日长请求不能把完成量记回昨天，也不能改写归档时间。
+func TestCompletionMetricsPreserveArchiveStart(t *testing.T) {
+	now := time.Date(2026, 12, 31, 0, 0, 5, 500_000_000, time.Local)
+	start := now.Add(-70 * time.Second)
+	dir := t.TempDir()
+	r := New(Config{Enabled: true, Dir: dir})
+	r.now = func() time.Time { return now }
+	r.Record(Event{RequestID: "short", Time: now.Add(-100 * time.Millisecond), OK: true, Status: 200, DurationMs: 100})
+	r.Record(Event{RequestID: "stream", Time: start, Status: 200, Outcome: OutcomeStreamError, DurationMs: 70_000})
+	r.Close()
+
+	s := r.Snapshot()
+	if s.QPS != 0.2 || s.QPS1m != 0.03 || s.QPSPeak != 2 {
+		t.Errorf("同秒完成两条：qps=%v qps_1m=%v peak=%v", s.QPS, s.QPS1m, s.QPSPeak)
+	}
+	want := SeriesPoint{T: "2026-12-31T00:00", Requests: 2, Errors: 1, ErrorRate: 50, AvgDurationMs: 35_050, MaxDurationMs: 70_000}
+	if len(s.Series) != 1 || s.Series[0] != want {
+		t.Errorf("完成分钟 = %+v, want %+v", s.Series, want)
+	}
+	if len(s.Recent) != 2 || !s.Recent[0].Time.Equal(start) {
+		t.Errorf("最近记录未保留长请求开始时间：%+v", s.Recent)
+	}
+	rows, err := r.ReadArchive(2, Filter{From: start, To: start})
+	if err != nil || len(rows) != 1 || rows[0].RequestID != "stream" || !rows[0].Time.Equal(start) {
+		t.Fatalf("按开始时间筛选归档：rows=%+v err=%v", rows, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "requests-2026-12-30.jsonl")); err != nil {
+		t.Errorf("跨日请求未归档到开始日期：%v", err)
+	}
+}
+
+func TestCompletionMetricsRingCollision(t *testing.T) {
+	now := time.Date(2026, 12, 31, 9, 1, 0, 0, time.Local)
+	r := New(Config{})
+	r.now = func() time.Time { return now }
+	r.Record(Event{Time: now, OK: true})
+	// 旧开始时间与当前秒在 60 槽环形数组中同位，不能清零刚写入的计数。
+	r.Record(Event{Time: now.Add(-time.Minute), OK: true, DurationMs: 60_000})
+	if s := r.Snapshot(); s.QPS != 0.2 || s.QPS1m != 0.03 || s.QPSPeak != 2 {
+		t.Fatalf("秒桶被覆盖：qps=%v qps_1m=%v peak=%v", s.QPS, s.QPS1m, s.QPSPeak)
+	}
+	now = now.Add(60 * time.Second)
+	r.Record(Event{OK: true})
+	if s := r.Snapshot(); s.QPS != 0.1 || s.QPS1m != 0.02 || s.QPSPeak != 2 || !s.Recent[0].Time.Equal(now) {
+		t.Fatalf("秒桶轮转或空时间回填错误：%+v", s)
+	}
+}
+
+func TestCompletionSeriesRetentionBoundary(t *testing.T) {
+	base := time.Date(2026, 12, 30, 9, 0, 0, 0, time.Local)
+	now := base
+	r := New(Config{})
+	r.now = func() time.Time { return now }
+	r.Record(Event{OK: true})
+	now = base.Add(time.Minute)
+	r.Record(Event{OK: true})
+	now = base.Add(24 * time.Hour)
+	// 在保留窗口外开始，恰好在窗口滚动时完成。
+	r.Record(Event{Time: base, OK: true, DurationMs: (24 * time.Hour).Milliseconds()})
+	pts := r.Series(SeriesMaxMinutes)
+	if len(pts) != 2 || pts[0].T != "2026-12-30T09:01" || pts[1].T != "2026-12-31T09:00" {
+		t.Fatalf("24 小时窗口边界错误：%+v", pts)
+	}
+	if _, stale := r.series[base.Unix()/60]; stale {
+		t.Fatal("过期分钟仍占用内存")
+	}
+}
+
 func TestMinuteSeriesAggregation(t *testing.T) {
 	base := time.Date(2026, 12, 29, 9, 0, 0, 0, time.Local)
-	now := base
+	now := base.Add(10 * time.Second)
 	r := New(Config{})
 	r.now = func() time.Time { return now }
 
@@ -93,7 +161,7 @@ func TestSeriesPersistenceAndReload(t *testing.T) {
 	cfg := Config{Enabled: true, Dir: dir, RetentionDays: 7, MaxBytes: 1 << 20, FileMaxBytes: 1 << 20}
 
 	r1 := New(cfg)
-	r1.now = func() time.Time { return base }
+	r1.now = func() time.Time { return base.Add(4 * time.Second) }
 	r1.Record(Event{Time: base.Add(2 * time.Second), OK: true, Status: 200, DurationMs: 100})
 	r1.Record(Event{Time: base.Add(3 * time.Second), OK: false, Status: 502, DurationMs: 400})
 	r1.Close()
@@ -132,7 +200,8 @@ func TestSeriesPersistOnMinuteRollover(t *testing.T) {
 	r.now = func() time.Time { return now }
 
 	r.Record(Event{Time: base, OK: true, Status: 200, DurationMs: 10})
-	r.Record(Event{Time: base.Add(time.Minute), OK: true, Status: 200, DurationMs: 20})
+	now = base.Add(time.Minute)
+	r.Record(Event{Time: now.Add(-20 * time.Millisecond), OK: true, Status: 200, DurationMs: 20})
 
 	raw, err := os.ReadFile(filepath.Join(dir, seriesFileName))
 	if err != nil {

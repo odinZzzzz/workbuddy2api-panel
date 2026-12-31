@@ -81,7 +81,7 @@ type Config struct {
 // 归档里不会出现来源字段）——来源信息比 token 计数敏感，运营可自行决定是否落盘。
 // 仍然不写提示词、响应正文、Authorization 或其它凭证。
 type Event struct {
-	Time       time.Time `json:"time"`
+	Time       time.Time `json:"time"` // 请求开始时间，用于明细、日期归档及筛选
 	RequestID  string    `json:"request_id"`
 	Path       string    `json:"path"`
 	Account    string    `json:"account,omitempty"`
@@ -151,7 +151,7 @@ type Snapshot struct {
 	HTTPSuccessRate float64       `json:"http_success_rate"`
 	AvgDurationMs   float64       `json:"avg_duration_ms"`
 	// QPS 是最近 10 秒完成请求数 / 10；QPS1m 是最近 60 秒 / 60。
-	// 完成时间取 Event.Time（Record 未填时补当前时间），空闲窗口自然回落到 0。
+	// 速率、峰值和分钟时序均按 Record 记账时刻统计，不按请求开始时间统计。
 	QPS     float64 `json:"qps"`
 	QPS1m   float64 `json:"qps_1m"`
 	QPSPeak float64 `json:"qps_peak"` // 进程启动以来任一整秒的最大完成数
@@ -260,9 +260,6 @@ func (r *Recorder) Record(e Event) {
 	if r == nil {
 		return
 	}
-	if e.Time.IsZero() {
-		e.Time = r.nowTime()
-	}
 	if e.Outcome == "" {
 		if e.Status == 200 && e.OK {
 			e.Outcome = OutcomeSuccess
@@ -271,6 +268,11 @@ func (r *Recorder) Record(e Event) {
 		}
 	}
 	r.mu.Lock()
+	// 在锁内按完成记账顺序取时，避免迟到的长请求用旧开始时间覆盖当前秒桶。
+	completedAt := r.nowTime()
+	if e.Time.IsZero() {
+		e.Time = completedAt
+	}
 	if r.inFlight > 0 {
 		r.inFlight--
 	}
@@ -286,7 +288,7 @@ func (r *Recorder) Record(e Event) {
 	if len(r.recent) > recentLimit {
 		r.recent = r.recent[:recentLimit]
 	}
-	persistDue := r.observeMetricsLocked(e)
+	persistDue := r.observeMetricsLocked(e, completedAt.Unix())
 	r.mu.Unlock()
 	if r.archive != nil {
 		r.archive.enqueue(e)
@@ -372,8 +374,7 @@ func round2(v float64) float64 {
 
 // observeMetricsLocked 更新 QPS 整秒桶与分钟聚合；返回 true 表示换到了新分钟，
 // 调用方应在释放锁后落盘一次（磁盘 IO 不放在请求路径的互斥区里）。
-func (r *Recorder) observeMetricsLocked(e Event) bool {
-	sec := e.Time.Unix()
+func (r *Recorder) observeMetricsLocked(e Event, sec int64) bool {
 	idx := int(sec % qpsLongSeconds)
 	if idx < 0 {
 		idx += qpsLongSeconds
