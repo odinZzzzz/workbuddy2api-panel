@@ -2,10 +2,12 @@ package panel
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,6 +31,79 @@ func validArchiveDay(day string) bool {
 	return true
 }
 
+type archivePart struct {
+	name string
+	seq  int
+}
+
+// parseArchiveFileName 解析 requests-YYYY-MM-DD[.N].jsonl；返回日期与轮转序号。
+func parseArchiveFileName(name string) (day string, seq int, ok bool) {
+	if !strings.HasPrefix(name, "requests-") || !strings.HasSuffix(name, ".jsonl") {
+		return "", 0, false
+	}
+	stem := strings.TrimSuffix(strings.TrimPrefix(name, "requests-"), ".jsonl")
+	day = stem
+	if i := strings.LastIndex(stem, "."); i > 0 {
+		n, err := strconv.Atoi(stem[i+1:])
+		if err != nil || n < 0 {
+			return "", 0, false
+		}
+		day, seq = stem[:i], n
+	}
+	if !validArchiveDay(day) {
+		return "", 0, false
+	}
+	return day, seq, true
+}
+
+// archivePartsForDay 返回某天按轮转序号升序排列的全部分片（基准文件 seq=0）。
+func archivePartsForDay(dir, day string) []archivePart {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	parts := make([]archivePart, 0, 4)
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		d, seq, ok := parseArchiveFileName(e.Name())
+		if ok && d == day {
+			parts = append(parts, archivePart{name: e.Name(), seq: seq})
+		}
+	}
+	sort.Slice(parts, func(i, j int) bool {
+		if parts[i].seq == parts[j].seq {
+			return parts[i].name < parts[j].name
+		}
+		return parts[i].seq < parts[j].seq
+	})
+	return parts
+}
+
+// archiveDays 返回目录下出现过的全部日期（升序去重；只剩轮转分片也算）。
+func archiveDays(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	set := make(map[string]struct{})
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if d, _, ok := parseArchiveFileName(e.Name()); ok {
+			set[d] = struct{}{}
+		}
+	}
+	days := make([]string, 0, len(set))
+	for d := range set {
+		days = append(days, d)
+	}
+	sort.Strings(days)
+	return days
+}
+
 // requestLogsDays GET /panel/api/request_logs/days
 //
 // 返回归档目录下已有的日期（升序），供前端做日期选择。目录不存在时返回空列表。
@@ -41,23 +116,10 @@ func (p *Panel) requestLogsDays(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": false, "days": []string{}})
 		return
 	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": true, "days": []string{}})
-		return
+	days := archiveDays(dir)
+	if days == nil {
+		days = []string{}
 	}
-	days := make([]string, 0, len(entries))
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasPrefix(name, "requests-") || !strings.HasSuffix(name, ".jsonl") {
-			continue
-		}
-		day := strings.TrimSuffix(strings.TrimPrefix(name, "requests-"), ".jsonl")
-		if validArchiveDay(day) {
-			days = append(days, day)
-		}
-	}
-	sort.Strings(days)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "enabled": true, "days": days})
 }
 
@@ -82,49 +144,45 @@ func (p *Panel) requestLogsDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "day 需要 YYYY-MM-DD（示例 2026-10-30）")
 		return
 	}
-	path := filepath.Join(dir, "requests-"+day+".jsonl")
-	f, err := os.Open(path)
-	if err != nil {
+	parts := archivePartsForDay(dir, day)
+	if len(parts) == 0 {
 		// 列出可用日期，省掉用户再点一次"有哪些"
 		avail := ""
-		if entries, derr := os.ReadDir(dir); derr == nil {
-			var days []string
-			for _, e := range entries {
-				name := e.Name()
-				if strings.HasPrefix(name, "requests-") && strings.HasSuffix(name, ".jsonl") {
-					d := strings.TrimSuffix(strings.TrimPrefix(name, "requests-"), ".jsonl")
-					if validArchiveDay(d) {
-						days = append(days, d)
-					}
-				}
-			}
-			sort.Strings(days)
-			if len(days) > 0 {
-				avail = "；可用日期：" + strings.Join(days, ", ")
-			}
+		if days := archiveDays(dir); len(days) > 0 {
+			avail = "；可用日期：" + strings.Join(days, ", ")
 		}
 		writeErr(w, http.StatusNotFound, "该日期没有归档文件："+day+avail)
 		return
 	}
-	defer f.Close()
-	stat, err := f.Stat()
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "stat archive: "+err.Error())
-		return
+	files := make([]*os.File, 0, len(parts))
+	closeFiles := func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	}
+	defer closeFiles()
+	for _, part := range parts {
+		f, err := os.Open(filepath.Join(dir, part.name))
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "open archive: "+err.Error())
+			return
+		}
+		files = append(files, f)
 	}
 	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"requests-%s.jsonl\"", day))
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", stat.Size()))
+	if len(files) == 1 {
+		stat, err := files[0].Stat()
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "stat archive: "+err.Error())
+			return
+		}
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", stat.Size()))
+	}
 	w.WriteHeader(http.StatusOK)
 	buf := make([]byte, 64*1024)
-	for {
-		n, rerr := f.Read(buf)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				return
-			}
-		}
-		if rerr != nil {
+	for _, f := range files {
+		if _, err := io.CopyBuffer(w, f, buf); err != nil {
 			return
 		}
 	}

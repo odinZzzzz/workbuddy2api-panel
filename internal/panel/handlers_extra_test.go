@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,6 +136,61 @@ func TestRequestLogsDaysAndDownload(t *testing.T) {
 	p2.requestLogsDownload(rec, httptest.NewRequest(http.MethodGet, "/panel/api/request_logs/download", nil))
 	if rec.Code != http.StatusOK { // 若跨日恰好今天文件已存在则 200
 		t.Errorf("缺省 day 应下载今天，got %d", rec.Code)
+	}
+}
+
+func TestRequestLogsDownloadRotatedShards(t *testing.T) {
+	dir := t.TempDir()
+	rl := reqlog.New(reqlog.Config{Dir: dir, Enabled: true, RetentionDays: 7, QueueSize: 16})
+	t.Cleanup(rl.Close)
+	files := map[string]string{
+		"requests-2026-12-03.jsonl":     "base\n",
+		"requests-2026-12-03.1.jsonl":   "one\n",
+		"requests-2026-12-03.2.jsonl":   "two\n",
+		"requests-2026-12-03.10.jsonl":  "ten\n",
+		"requests-2026-12-04.4.jsonl":   "only-four\n",
+		"requests-2026-12-03.bad.jsonl": "bad\n",
+		"requests-2026-12-03.5.tmp":     "ignored\n",
+		"request-series.json":           "ignored\n",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := New(Config{Version: "test", RequestLog: rl})
+
+	rec := httptest.NewRecorder()
+	p.requestLogsDays(rec, httptest.NewRequest(http.MethodGet, "/panel/api/request_logs/days", nil))
+	m := decodeBody(t, rec)
+	days, _ := m["days"].([]any)
+	if len(days) != 2 || days[0] != "2026-12-03" || days[1] != "2026-12-04" {
+		t.Fatalf("日期列表=%v，期望 12-03/12-04（分片去重、忽略非法名）", m["days"])
+	}
+
+	rec = httptest.NewRecorder()
+	p.requestLogsDownload(rec, httptest.NewRequest(http.MethodGet, "/panel/api/request_logs/download?day=2026-12-03", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("分片下载 yyyy 状态=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got, want := rec.Body.String(), "base\none\ntwo\nten\n"; got != want {
+		t.Errorf("分片顺序/内容=%q want %q", got, want)
+	}
+	if strings.Contains(rec.Body.String(), "bad\n") || strings.Contains(rec.Body.String(), "only-four") {
+		t.Errorf("混入了非法/异日内容: %q", rec.Body.String())
+	}
+
+	// 只剩轮转分片（没有基准文件）也应可下载。
+	rec = httptest.NewRecorder()
+	p.requestLogsDownload(rec, httptest.NewRequest(http.MethodGet, "/panel/api/request_logs/download?day=2026-12-04", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "only-four\n" {
+		t.Fatalf("仅分片下载=%d %q", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	p.requestLogsDownload(rec, httptest.NewRequest(http.MethodGet, "/panel/api/request_logs/download?day=2026-12-05", nil))
+	if rec.Code != http.StatusNotFound || !containsAll(rec.Body.String(), "2026-12-03", "2026-12-04") {
+		t.Errorf("缺失日期提示=%d %s", rec.Code, rec.Body.String())
 	}
 }
 
