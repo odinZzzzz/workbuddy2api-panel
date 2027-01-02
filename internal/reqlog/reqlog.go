@@ -220,6 +220,10 @@ type Recorder struct {
 	lastSeriesMinute int64
 	seriesPath       string
 	persistMu        sync.Mutex
+	persistCh        chan struct{}
+	persistStop      chan struct{}
+	persistDone      chan struct{}
+	persistCloseOnce sync.Once
 }
 
 // New 创建记录器；Dir 为空或 Enabled=false 时只启用内存指标。
@@ -240,6 +244,10 @@ func New(cfg Config) *Recorder {
 	if cfg.Enabled && strings.TrimSpace(cfg.Dir) != "" {
 		r.seriesPath = filepath.Join(cfg.Dir, seriesFileName)
 		r.loadSeries()
+		r.persistCh = make(chan struct{}, 1)
+		r.persistStop = make(chan struct{})
+		r.persistDone = make(chan struct{})
+		go r.seriesWriter()
 	}
 	return r
 }
@@ -294,7 +302,7 @@ func (r *Recorder) Record(e Event) {
 		r.archive.enqueue(e)
 	}
 	if persistDue {
-		r.persistSeries()
+		r.schedulePersist()
 	}
 }
 
@@ -357,11 +365,45 @@ func (r *Recorder) Close() {
 	if r == nil {
 		return
 	}
+	r.stopPersistWriter()
 	r.persistSeries()
 	if r.archive == nil {
 		return
 	}
 	r.archive.close()
+}
+
+// schedulePersist 只发一个合并信号；写盘由单独的 worker 完成，Record 不等待磁盘。
+func (r *Recorder) schedulePersist() {
+	if r.persistCh == nil {
+		return
+	}
+	select {
+	case r.persistCh <- struct{}{}:
+	default: // 已有待写快照，合并即可
+	}
+}
+
+func (r *Recorder) seriesWriter() {
+	defer close(r.persistDone)
+	for {
+		select {
+		case <-r.persistCh:
+			r.persistSeries()
+		case <-r.persistStop:
+			return
+		}
+	}
+}
+
+func (r *Recorder) stopPersistWriter() {
+	if r.persistStop == nil {
+		return
+	}
+	r.persistCloseOnce.Do(func() {
+		close(r.persistStop)
+		<-r.persistDone
+	})
 }
 
 func round1(v float64) float64 {
@@ -518,9 +560,9 @@ func (r *Recorder) persistSeries() {
 	r.persistMu.Lock()
 	defer r.persistMu.Unlock()
 
+	r.mu.Lock()
 	nowMinute := r.nowTime().Unix() / 60
 	cutoff := nowMinute - seriesRetentionMinutes + 1
-	r.mu.Lock()
 	points := make([]seriesDiskPoint, 0, len(r.series))
 	for m, acc := range r.series {
 		if m < cutoff {

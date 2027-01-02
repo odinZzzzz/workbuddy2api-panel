@@ -366,6 +366,8 @@ curl -sN http://localhost:7863/v1/chat/completions \
 
 恢复时会校验时序文件版本与 24 小时窗口：未知版本整份忽略；未来分钟、负耗时或 `errors > requests` 的脏点跳过，不写回后续快照，内存最多保留 1440 个分钟点。
 
+时序写盘不阻塞请求路径：`Record` 只发送合并信号，单个后台 worker 负责原子落盘；`Close` 会停止 worker 并同步刷出最后快照。归档关闭时不启动时序写盘 worker，也不写文件。
+
 粘性号占满时先短等再借号，不改绑；普通轮转同样原子选号并占位。整个请求共用 500ms 等位预算，耗尽后仍满载返回 `429 pool_busy` 和 `Retry-After: 1`，不与令牌限流或上游超时混淆。参考 [misakano7545 的满载原因判定和分段观测](https://github.com/misakano7545/workbuddy2api-panel/tree/4ea2c1644a0938dd994af9d3f6b6001c4f4c001e)。
 
 请求记录 `timing`：首帧前的网关处理 `gateway_ms`（含 `slot_wait_ms`）和各次上游等待 `upstream_ms`（含 HTTP 发起至返回响应头或失败的 `headers_ms`）分开计。`generation_ms` 从首个有效 SSE 数据帧到读完或中断，含转发耗时；没有首帧则省略。旧归档没有分段时显示 `—`。输入达到 30 万 / 50 万 token 的提示按上游返回值展示，不截断请求。

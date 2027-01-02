@@ -190,6 +190,24 @@ func TestSeriesPersistenceAndReload(t *testing.T) {
 	}
 }
 
+func waitSeriesFilePoints(t *testing.T, path string, want int) seriesFile {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			var f seriesFile
+			if json.Unmarshal(raw, &f) == nil && len(f.Points) == want {
+				return f
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("等待时序落盘 %d 点超时: %v", want, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestSeriesPersistOnMinuteRollover(t *testing.T) {
 	dir := t.TempDir()
 	base := time.Now().Truncate(time.Minute)
@@ -200,19 +218,59 @@ func TestSeriesPersistOnMinuteRollover(t *testing.T) {
 	r.now = func() time.Time { return now }
 
 	r.Record(Event{Time: base, OK: true, Status: 200, DurationMs: 10})
+	r.mu.Lock()
 	now = base.Add(time.Minute)
+	r.mu.Unlock()
 	r.Record(Event{Time: now.Add(-20 * time.Millisecond), OK: true, Status: 200, DurationMs: 20})
 
-	raw, err := os.ReadFile(filepath.Join(dir, seriesFileName))
-	if err != nil {
-		t.Fatalf("换分钟未触发落盘: %v", err)
-	}
-	var f seriesFile
-	if err := json.Unmarshal(raw, &f); err != nil {
-		t.Fatalf("时序文件非法 JSON: %v", err)
-	}
+	f := waitSeriesFilePoints(t, filepath.Join(dir, seriesFileName), 2)
 	if len(f.Points) != 2 || f.Points[0].Minute != base.Unix()/60 || f.Points[1].Minute != base.Add(time.Minute).Unix()/60 {
 		t.Fatalf("换分钟落盘点 = %+v", f.Points)
+	}
+}
+
+func TestSeriesPersistenceDoesNotBlockRecord(t *testing.T) {
+	dir := t.TempDir()
+	// 用两分钟前作为基准，保证 base+1 分钟在真实时间下也不是未来分钟（loadSeries 会拒绝未来点）。
+	base := time.Now().Add(-2 * time.Minute).Truncate(time.Minute)
+	r := New(Config{Enabled: true, Dir: dir, RetentionDays: 7, MaxBytes: 1 << 20, FileMaxBytes: 1 << 20})
+	t.Cleanup(r.Close)
+	r.now = func() time.Time { return base }
+
+	r.persistMu.Lock()
+	locked := true
+	unlock := func() {
+		if locked {
+			r.persistMu.Unlock()
+			locked = false
+		}
+	}
+	defer unlock()
+
+	start := time.Now()
+	r.Record(Event{OK: true, Status: 200, DurationMs: 5})
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("首条 Record 被写盘阻塞: %v", elapsed)
+	}
+	r.mu.Lock()
+	r.now = func() time.Time { return base.Add(time.Minute) }
+	r.mu.Unlock()
+	r.Record(Event{Time: base.Add(time.Minute), OK: true, Status: 200, DurationMs: 6})
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("跨分钟 Record 被写盘阻塞: %v", elapsed)
+	}
+	unlock()
+
+	f := waitSeriesFilePoints(t, filepath.Join(dir, seriesFileName), 2)
+	if f.Points[0].Requests != 1 || f.Points[1].Requests != 1 {
+		t.Fatalf("合并快照落盘 = %+v", f.Points)
+	}
+	r.Close()
+	r2 := New(Config{Enabled: true, Dir: dir})
+	t.Cleanup(r2.Close)
+	r2.now = func() time.Time { return base.Add(time.Minute) }
+	if got := r2.Snapshot().Series; len(got) != 2 {
+		t.Fatalf("重启恢复 = %+v", got)
 	}
 }
 
@@ -267,6 +325,7 @@ func TestSeriesLoadRejectsInvalidPoints(t *testing.T) {
 	later := base.Add(time.Minute)
 	r.now = func() time.Time { return later }
 	r.Record(Event{OK: true, Status: 200, DurationMs: 10})
+	r.Close()
 	raw, err = os.ReadFile(filepath.Join(dir, seriesFileName))
 	if err != nil {
 		t.Fatal(err)
